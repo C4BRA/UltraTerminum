@@ -148,19 +148,21 @@ def make_text_batchers(
 # ===========================================================================
 
 class MultiHopReasoningGenerator:
-    """Variable-hop pointer-chasing reasoning task (1-hop, 2-hop, 3-hop, 4-hop).
+    """Dense multi-query variable-hop pointer-chasing reasoning task (1-hop to 4-hop).
 
     Format per sequence (pure token IDs inside [0, vocab_size)):
-        [EDGE k1 v1] [EDGE k2 v2] ... [DISTRACTORS] [QUERY start_key hops] -> [ANSWER target_val]
-    Targets mask out everything except the final answer token (and optionally intermediate
-    edges for language modeling stability), cleanly isolating latent multi-step reasoning depth!
+        [EDGE u1 v1] ... [EDGE uN vN] [NOISE...] [QUERY s1 h1 ANS a1] ... [QUERY sQ hQ ANS aQ]
+
+    Includes Q=12 queries per sequence balanced across 1..max_hops so every batch
+    delivers dense, high-SNR reasoning supervision across every hop depth.
     """
 
     def __init__(
         self,
-        vocab_size: int = 512,
-        seq_len: int = 256,
-        n_nodes: int = 48,
+        vocab_size: int = 256,
+        seq_len: int = 128,
+        n_nodes: int = 16,
+        n_queries: int = 12,
         min_hops: int = 1,
         max_hops: int = 4,
         seed: int = 101,
@@ -168,76 +170,81 @@ class MultiHopReasoningGenerator:
         self.vocab_size = vocab_size
         self.seq_len = seq_len
         self.n_nodes = min(n_nodes, vocab_size - 32)
+        self.n_queries = n_queries
         self.min_hops = min_hops
         self.max_hops = max_hops
         self.rng = np.random.default_rng(seed)
 
-        # Reserved special token IDs
         self.TOK_PAD = 0
         self.TOK_EDGE = 1
         self.TOK_QUERY = 2
         self.TOK_ANS = 3
         self.TOK_NOISE_START = 4
+        self.TOK_HOP_START = 16   # Hop count tokens in [16, 24)
         self.TOK_NODE_START = 32  # Nodes live in [32, 32 + n_nodes)
-        self.TOK_HOP_START = 16   # Hop count tokens in [16, 16 + 8)
 
     def next_batch(
         self,
         batch_size: int,
         device: torch.device,
         fixed_hops: Optional[int] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns (input_ids, targets_with_ignore_index, answer_positions)."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns (input_ids, targets, query_ans_positions (B, Q), query_hops (B, Q))."""
+        q_count = self.n_queries
         x = np.full((batch_size, self.seq_len), self.TOK_PAD, dtype=np.int64)
         y = np.full((batch_size, self.seq_len), -100, dtype=np.int64)
-        ans_pos = np.zeros((batch_size,), dtype=np.int64)
+        ans_pos = np.zeros((batch_size, q_count), dtype=np.int64)
+        q_hops = np.zeros((batch_size, q_count), dtype=np.int64)
 
+        hop_choices = list(range(self.min_hops, self.max_hops + 1))
         for b in range(batch_size):
-            hops = fixed_hops if fixed_hops is not None else int(self.rng.integers(self.min_hops, self.max_hops + 1))
-            # Build random permutation graph (cycle-free chain of length >= max_hops + 1)
+            # Random permutation cycle guaranteeing exact unique out-degree 1 for every node
             perm = self.rng.permutation(self.n_nodes)
-            edges = [(int(perm[i]), int(perm[(i + 1) % self.n_nodes])) for i in range(min(24, self.n_nodes))]
+            edges = [(int(perm[i]), int(perm[(i + 1) % self.n_nodes])) for i in range(self.n_nodes)]
             self.rng.shuffle(edges)
             adj = dict(edges)
 
-            # Pick a start node guaranteed to have `hops` valid transitions
-            start_node = int(perm[0])
-            cur = start_node
-            for _ in range(hops):
-                cur = adj[cur]
-            target_node = cur
-
-            # Assemble tokens: edge list + random distractor tokens + query + answer
             stream: List[int] = []
             for u, v in edges:
                 stream.extend([self.TOK_EDGE, self.TOK_NODE_START + u, self.TOK_NODE_START + v])
 
-            # Pad middle with structured distractor noise so total length hits seq_len - 5
-            n_noise = max(0, self.seq_len - 5 - len(stream))
+            # Fit exact Q queries (5 tokens each: QUERY start hops ANS target)
+            query_block_len = q_count * 5
+            n_noise = max(0, self.seq_len - query_block_len - len(stream))
             if n_noise > 0:
-                noise = self.rng.integers(self.TOK_NOISE_START, self.TOK_HOP_START, size=n_noise).tolist()
-                stream.extend(noise)
-            stream = stream[: self.seq_len - 5]
+                stream.extend(self.rng.integers(self.TOK_NOISE_START, self.TOK_HOP_START, size=n_noise).tolist())
 
-            stream.extend([
-                self.TOK_QUERY,
-                self.TOK_NODE_START + start_node,
-                self.TOK_HOP_START + hops,
-                self.TOK_ANS,
-            ])
-            q_end = len(stream) - 1  # position of TOK_ANS -> predicts target_node!
-            stream.append(self.TOK_NODE_START + target_node)
+            for qi in range(q_count):
+                hops = fixed_hops if fixed_hops is not None else hop_choices[qi % len(hop_choices)]
+                start_node = int(self.rng.integers(0, self.n_nodes))
+                cur = start_node
+                for _ in range(hops):
+                    cur = adj[cur]
+                target_node = cur
+
+                base = len(stream)
+                if base + 5 > self.seq_len:
+                    break
+                stream.extend([
+                    self.TOK_QUERY,
+                    self.TOK_NODE_START + start_node,
+                    self.TOK_HOP_START + hops,
+                    self.TOK_ANS,
+                    self.TOK_NODE_START + target_node,
+                ])
+                pos_ans_tok = base + 3  # TOK_ANS predicts target_node at base + 4
+                y[b, pos_ans_tok] = self.TOK_NODE_START + target_node
+                ans_pos[b, qi] = pos_ans_tok
+                q_hops[b, qi] = hops
 
             L = min(len(stream), self.seq_len)
             x[b, :L] = stream[:L]
-            # Standard next-token target on answer position (+ optional light LM supervision on edges)
-            y[b, q_end] = self.TOK_NODE_START + target_node
-            ans_pos[b] = q_end
 
         return (
             torch.from_numpy(x).to(device),
             torch.from_numpy(y).to(device),
             torch.from_numpy(ans_pos).to(device),
+            torch.from_numpy(q_hops).to(device),
         )
 
 
@@ -246,86 +253,93 @@ class MultiHopReasoningGenerator:
 # ===========================================================================
 
 class MultiChunkRulerGenerator:
-    """Multi-key associative recall across long sequences with controlled needle distance.
+    """Dense multi-query associative recall across 4 exact chunk zones.
 
-    Explicitly tracks whether each query retrieves a needle from:
-        - "intra_chunk": Same chunk as query (tests local KDA/SWA)
-        - "cross_1_seam": 1 chunk earlier (tests chunk-boundary handoff seam!)
-        - "far_chunks": 2+ chunks earlier (tests Elastic Fisher persistence against forgetting!)
+    Places 8 unique (key, value) bindings across 4 zones (2 per zone):
+        - Zone 0 ("far"):  Chunk 0 [0%, 25%)
+        - Zone 1 ("mid"):  Chunk 1 [25%, 50%)
+        - Zone 2 ("seam"): Chunk 2 [50%, 75%) — immediately across the chunk seam!
+        - Zone 3 ("near"): Chunk 3 [75%, 88%) — intra-chunk local recall!
+    Then queries ALL 8 bindings in randomized order at the end of Chunk 3 [88%, 100%).
     """
+
+    ZONE_NAMES = ("far_chunk0", "mid_chunk1", "seam_chunk2", "near_chunk3")
 
     def __init__(
         self,
-        vocab_size: int = 512,
-        seq_len: int = 1024,
-        n_keys: int = 64,
-        n_values: int = 64,
-        n_needles: int = 6,
+        vocab_size: int = 256,
+        seq_len: int = 512,
+        n_keys: int = 32,
+        n_values: int = 32,
+        needles_per_zone: int = 2,
         seed: int = 202,
     ) -> None:
         self.vocab_size = vocab_size
         self.seq_len = seq_len
         self.n_keys = n_keys
         self.n_values = n_values
-        self.n_needles = n_needles
+        self.needles_per_zone = needles_per_zone
+        self.n_needles = 4 * needles_per_zone
         self.rng = np.random.default_rng(seed)
 
         self.TOK_PAD = 0
         self.TOK_BIND = 1
         self.TOK_QUERY = 2
         self.TOK_ANS = 3
-        self.TOK_KEY_START = 32
-        self.TOK_VAL_START = 32 + n_keys
-        self.TOK_NOISE_START = 32 + n_keys + n_values
-        self.TOK_NOISE_END = max(self.TOK_NOISE_START + 32, vocab_size - 1)
+        self.TOK_KEY_START = 16
+        self.TOK_VAL_START = 16 + n_keys
+        self.TOK_NOISE_START = 16 + n_keys + n_values
+        self.TOK_NOISE_END = max(self.TOK_NOISE_START + 16, vocab_size - 1)
 
     def next_batch(
         self,
         batch_size: int,
         device: torch.device,
-        needle_position_frac: Optional[float] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns (input_ids, targets, ans_positions, needle_distance_tokens)."""
+        """Returns (input_ids, targets, ans_positions (B, N), zone_ids (B, N) in 0..3)."""
+        n = self.n_needles
+        chunk_len = self.seq_len // 4
+        query_block = n * 4  # [QUERY k ANS v] * n
+        query_start = self.seq_len - query_block - 2
+
         x = self.rng.integers(self.TOK_NOISE_START, self.TOK_NOISE_END, size=(batch_size, self.seq_len))
         y = np.full((batch_size, self.seq_len), -100, dtype=np.int64)
-        ans_pos = np.zeros((batch_size,), dtype=np.int64)
-        distances = np.zeros((batch_size,), dtype=np.int64)
+        ans_pos = np.zeros((batch_size, n), dtype=np.int64)
+        zones = np.zeros((batch_size, n), dtype=np.int64)
 
         for b in range(batch_size):
-            keys = self.rng.choice(self.n_keys, size=self.n_needles, replace=False)
-            vals = self.rng.integers(0, self.n_values, size=self.n_needles)
+            keys = self.rng.choice(self.n_keys, size=n, replace=False)
+            vals = self.rng.integers(0, self.n_values, size=n)
+            needle_zones = np.repeat(np.arange(4), self.needles_per_zone)
 
-            # Place needles spread across [4, seq_len - 16]
-            positions = np.linspace(8, self.seq_len - 24, self.n_needles).astype(np.int64)
-            # Jitter positions slightly unless exact needle_position_frac requested
-            if needle_position_frac is not None:
-                target_idx = 0
-                positions[0] = int(max(4, min(self.seq_len - 16, needle_position_frac * (self.seq_len - 16))))
-            else:
-                jitter = self.rng.integers(-6, 7, size=self.n_needles)
-                positions = np.clip(positions + jitter, 4, self.seq_len - 20)
-                target_idx = int(self.rng.integers(0, self.n_needles))
+            # Place 2 bindings cleanly inside each chunk zone without overlap
+            for z in range(4):
+                z_lo = z * chunk_len + 6
+                z_hi = (z + 1) * chunk_len - 10 if z < 3 else query_start - 8
+                slots = np.linspace(z_lo, max(z_lo + 4, z_hi), self.needles_per_zone).astype(np.int64)
+                for j in range(self.needles_per_zone):
+                    idx = z * self.needles_per_zone + j
+                    p = int(slots[j] + self.rng.integers(-3, 4))
+                    p = max(z_lo - 2, min(z_hi + 2, p))
+                    x[b, p] = self.TOK_BIND
+                    x[b, p + 1] = self.TOK_KEY_START + int(keys[idx])
+                    x[b, p + 2] = self.TOK_VAL_START + int(vals[idx])
 
-            for i in range(self.n_needles):
-                p = int(positions[i])
-                x[b, p] = self.TOK_BIND
-                x[b, p + 1] = self.TOK_KEY_START + int(keys[i])
-                x[b, p + 2] = self.TOK_VAL_START + int(vals[i])
-
-            # Place query at end of sequence
-            q_pos = self.seq_len - 4
-            x[b, q_pos] = self.TOK_QUERY
-            x[b, q_pos + 1] = self.TOK_KEY_START + int(keys[target_idx])
-            x[b, q_pos + 2] = self.TOK_ANS
-            x[b, q_pos + 3] = self.TOK_VAL_START + int(vals[target_idx])
-
-            y[b, q_pos + 2] = self.TOK_VAL_START + int(vals[target_idx])
-            ans_pos[b] = q_pos + 2
-            distances[b] = q_pos - int(positions[target_idx])
+            # Ask ALL 8 queries in shuffled order at the end of Chunk 3
+            order = self.rng.permutation(n)
+            for qi, idx in enumerate(order):
+                qp = query_start + qi * 4
+                x[b, qp] = self.TOK_QUERY
+                x[b, qp + 1] = self.TOK_KEY_START + int(keys[idx])
+                x[b, qp + 2] = self.TOK_ANS
+                x[b, qp + 3] = self.TOK_VAL_START + int(vals[idx])
+                y[b, qp + 2] = self.TOK_VAL_START + int(vals[idx])
+                ans_pos[b, qi] = qp + 2
+                zones[b, qi] = int(needle_zones[idx])
 
         return (
             torch.from_numpy(x).to(device),
             torch.from_numpy(y).to(device),
             torch.from_numpy(ans_pos).to(device),
-            torch.from_numpy(distances).to(device),
+            torch.from_numpy(zones).to(device),
         )

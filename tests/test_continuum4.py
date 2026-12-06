@@ -29,7 +29,7 @@ def test_sigreg_distinguishes_isotropic_vs_collapsed():
     l_iso = loss_fn(z_iso)
     l_col = loss_fn(z_collapsed)
 
-    assert l_iso.item() < 0.05
+    assert l_iso.item() < 0.08
     assert l_col.item() > 10.0 * l_iso.item()
 
     # Gradient optimization on SIGReg must expand low-rank collapsed embeddings toward full isotropic rank
@@ -46,6 +46,14 @@ def test_sigreg_distinguishes_isotropic_vs_collapsed():
     diag_after = compute_collapse_diagnostics(z_opt)
     assert diag_after["effective_rank_ratio"] > 0.70
     assert 0.6 < diag_after["mean_var"] < 1.4
+    assert diag_after["off_diag_cov_rms"] < 0.12
+
+    # Regression test for Exp 1 finding: rank-8 subspace scaled to unit mean_var MUST be penalized strongly!
+    u_sub = torch.randn(512, 8)
+    basis, _ = torch.linalg.qr(torch.randn(128, 8))
+    z_subspace = (u_sub @ basis.T) * ((128.0 / 8.0) ** 0.5)  # mean_var == 1.0, yet rank == 8!
+    z_full = torch.randn(512, 128)
+    assert loss_fn(z_subspace).item() > 10.0 * loss_fn(z_full).item()
 
 
 def test_sinkhorn_birkhoff_polytope_invariants():

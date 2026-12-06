@@ -28,10 +28,14 @@ class SIGRegLoss(nn.Module):
         num_knots: int = 32,
         t_min: float = 0.2,
         t_max: float = 4.0,
+        cov_weight: float = 0.25,
+        var_weight: float = 1.0,
     ) -> None:
         super().__init__()
         self.num_slices = num_slices
         self.num_knots = num_knots
+        self.cov_weight = cov_weight
+        self.var_weight = var_weight
 
         t_nodes = torch.linspace(t_min, t_max, num_knots, dtype=torch.float32)
         dt = (t_max - t_min) / max(num_knots - 1, 1)
@@ -88,7 +92,27 @@ class SIGRegLoss(nn.Module):
             integrand = diff_real.square() + ecf_imag.square()
 
             ep_per_slice = (integrand * self.quad_weights.view(1, -1)).sum(dim=-1)
-            return ep_per_slice.mean()
+            ep_loss = ep_per_slice.mean()
+
+            # Exact Weak-SIGReg / VICReg spectral isotropy terms: eliminates low-rank
+            # correlated subspace shortcuts in high-D (where random 1D slice variance can
+            # still average to 1.0 while off-diagonal covariance explodes!).
+            extra = ep_loss.new_zeros(())
+            if (self.cov_weight > 0.0 or self.var_weight > 0.0) and n_samples > 8:
+                centered = z_flat - z_flat.mean(dim=0, keepdim=True)
+                if self.var_weight > 0.0:
+                    std = torch.sqrt(centered.square().mean(dim=0) + 1e-4)
+                    # Mean-zero + unit-std per coordinate (matches N(0, I_D))
+                    var_loss = (std - 1.0).square().mean() + z_flat.mean(dim=0).square().mean()
+                    extra = extra + self.var_weight * var_loss
+                if self.cov_weight > 0.0:
+                    cov = torch.matmul(centered.T, centered) / float(n_samples - 1)
+                    off_diag = cov - torch.diag(torch.diagonal(cov))
+                    # Scale by (1/D) * sum_{i!=j} cov_ij^2 so penalty is O(1) independent of D
+                    cov_loss = off_diag.square().sum() / float(dim)
+                    extra = extra + self.cov_weight * cov_loss
+
+            return ep_loss + extra
 
 
 @torch.no_grad()

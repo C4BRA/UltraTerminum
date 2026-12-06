@@ -479,7 +479,7 @@ class Continuum4Model(nn.Module):
             if m <= delta:
                 continue
             p_slice = pred[:, :-delta, :]
-            t_slice = targets[:, delta:, :]
+            t_slice = targets[:, delta:, :].detach() if self.cfg.world_detach_target else targets[:, delta:, :]
             valid = concept_mask[:, :-delta] & concept_mask[:, delta:]
             if valid.any():
                 mse = (p_slice - t_slice).float().square().mean(dim=-1)
@@ -609,8 +609,8 @@ class Continuum4Model(nn.Module):
         n_loops = self.cfg.active_loops_for_phase()
         use_ulacet = self.cfg.ulacet_enabled_for_phase() and (self.fast_pool is not None)
 
-        if use_ulacet:
-            if fast_state is None:
+        if use_ulacet or self.cfg.chunk_core_always:
+            if use_ulacet and fast_state is None:
                 fast_state = self.fast_pool.init_state(b, device=device, dtype=concepts.dtype)
             chunk_c = max(self.cfg.fast_chunk_concepts, 1)
             refined_chunks: List[torch.Tensor] = []
@@ -627,7 +627,12 @@ class Continuum4Model(nn.Module):
 
                 # 1. Read strictly from fast_state built ONLY from previous chunks (< start)
                 ref_sub, preds_sub, step1_sub = self._run_core_chunk(
-                    c_sub, m_sub, s_sub, fast_state, n_loops, unbounded_threshold=unbounded_threshold
+                    c_sub,
+                    m_sub,
+                    s_sub,
+                    fast_state if use_ulacet else None,
+                    n_loops,
+                    unbounded_threshold=unbounded_threshold,
                 )
                 refined_chunks.append(ref_sub)
                 for hi, p_h in enumerate(preds_sub):
@@ -636,16 +641,17 @@ class Continuum4Model(nn.Module):
                     loop_step1_chunks[li].append(p_l)
 
                 # 2. Chunk-boundary Muon-orthogonalized Elastic update on Predictive Gap e_t!
-                write_targets = e_sub if self.cfg.fast_write_surprise_only else c_sub
-                # Smooth surprise write weight in (0, 2) centered around unit normalized surprise
-                s_gate = 2.0 * torch.sigmoid((s_sub - 0.75) * 2.0)
-                fast_state, ulacet_diag = self.fast_pool.update_chunk(
-                    keys_x=c_sub,
-                    gap_targets=write_targets,
-                    surprise_weights=s_gate,
-                    state=fast_state,
-                    valid_mask=m_sub,
-                )
+                if use_ulacet:
+                    write_targets = e_sub if self.cfg.fast_write_surprise_only else c_sub
+                    # Smooth surprise write weight in (0, 2) centered around unit normalized surprise
+                    s_gate = 2.0 * torch.sigmoid((s_sub - 0.75) * 2.0)
+                    fast_state, ulacet_diag = self.fast_pool.update_chunk(
+                        keys_x=c_sub,
+                        gap_targets=write_targets,
+                        surprise_weights=s_gate,
+                        state=fast_state,
+                        valid_mask=m_sub,
+                    )
 
             refined_concepts = torch.cat(refined_chunks, dim=1)
             world_preds = [torch.cat(pc, dim=1) for pc in pred_chunks]

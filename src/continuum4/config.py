@@ -31,6 +31,7 @@ class C4Config:
     detach_ce_at_concept: bool = False  # Backup pivot arm for Test A if CE/SIGReg clash
     use_mhc: bool = True
     use_ulacet_memory: bool = True
+    chunk_core_always: bool = False  # If True, always chunk Tier 1 attention at fast_chunk_concepts (for fair Exp 3!)
     depth_routing_mode: Literal["predictive_gap", "learned_mor", "uniform", "random"] = "predictive_gap"
     trm_detached_loops: bool = True  # Detach cross-loop state for loops 1..K-1 (O(1) BPTT memory)
 
@@ -73,9 +74,10 @@ class C4Config:
     world_horizons: Tuple[int, ...] = (1, 2, 4)
     world_horizon_weights: Tuple[float, ...] = (1.0, 0.5, 0.25)
     world_loss_weight: float = 0.25
-    sigreg_loss_weight: float = 0.10
+    sigreg_loss_weight: float = 0.50
     sigreg_num_slices: int = 256
     sigreg_num_knots: int = 32
+    world_detach_target: bool = True  # Prevent encoder from collapsing future target c_{t+delta}
     improvement_loss_weight: float = 0.10  # TRM monotonic deep-improvement loss across loops
 
     # Pillar 1: Globally Shared uLaCET-MoE (LaCT + ETTT + uTTT-MoE + GAP-TTT)
@@ -160,6 +162,46 @@ def c4_tiny(**overrides) -> C4Config:
         fast_top_k=2,
         fast_rank=16,
         fast_chunk_concepts=8,
+    )
+    defaults.update(overrides)
+    return C4Config(**defaults)
+
+
+def c4_reasoning(**overrides) -> C4Config:
+    """Compact ~3M-param mechanistic preset for fast algorithmic reasoning & multi-chunk RULER grokking."""
+    defaults = dict(
+        vocab_size=256,
+        max_seq_len=1024,
+        pad_token_id=0,
+        d_tok=128,
+        n_codec_enc_layers=1,
+        n_codec_dec_layers=1,
+        codec_n_heads=4,
+        codec_swa_window=64,
+        kda_chunk_size=32,
+        engram_table_size=1024,
+        engram_d_emb=16,
+        engram_n_heads=2,
+        target_compression_ratio=4.0,
+        d_model=192,
+        n_core_layers=1,  # 1 core layer -> Loop-1 cannot solve 3-4 hop chains without latent recurrence!
+        n_heads=6,
+        n_kv_heads=2,
+        max_loops=4,
+        n_shared_experts=1,
+        n_routed_experts=4,
+        moe_top_k=2,
+        moe_expert_dim=256,
+        world_loss_weight=0.05,   # Keep auxiliary losses light vs algorithmic task CE
+        sigreg_loss_weight=0.10,
+        sigreg_num_slices=128,
+        sigreg_num_knots=16,
+        improvement_loss_weight=0.05,
+        n_fast_experts=4,
+        fast_top_k=2,
+        fast_rank=32,
+        fast_chunk_concepts=32,
+        fast_init_lr=0.15,
     )
     defaults.update(overrides)
     return C4Config(**defaults)

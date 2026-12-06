@@ -1,17 +1,18 @@
 """Experiment 2 (Kill-Tests B & D): 4-Lane mHC Recurrence + Predictive-Gap Depth Buckets.
 
-Tests Pillar 2 + Pillar 4 on variable-hop pointer-chasing reasoning (1-hop to 4-hop):
-    1. Loop1-Control: C4 with max_loops=1 (no depth recursion)
-    2. C4-Uniform-4Loops: 4-Lane mHC looped K=4 uniformly (upper-bound depth compute)
-    3. C4-Learned-MoR: 4-Lane mHC with learned MoR depth router (~1.875x avg loops)
-    4. C4-GapBucketed-mHC: Continuum-4 proposed Predictive-Gap depth buckets (~1.875x avg loops)
-    5. C4-GapBucketed-NoMHC: Ablation stripping 4-lane Birkhoff mHC (testing stability/gain of mHC)
+Mechanistic test of Pillar 2 + Pillar 4 using dense multi-query pointer chasing (12 queries
+per sequence across 1-, 2-, 3-, and 4-hop paths on a 16-node permutation graph; chance=6.25%):
+    - Uses compact 1-core-layer `reasoning` preset (~2.7M active params) so Loop-1 is
+      depth-limited on 3-4 hop composition while K=4 loops can compose multi-hop chains!
+    - Arms:
+        1. Loop1-Control: max_loops=1 (no depth recursion)
+        2. C4-Uniform-4Loops: 4-Lane mHC looped K=4 uniformly (upper-bound depth compute)
+        3. C4-Learned-MoR: 4-Lane mHC with learned MoR depth router (~1.875x avg loops)
+        4. C4-GapBucketed-mHC: Continuum-4 proposed Predictive-Gap depth buckets
+        5. C4-GapBucketed-NoMHC: Ablation stripping 4-lane Birkhoff mHC
 
-Evaluates accuracy broken down by hop depth (1-hop, 2-hop, 3-hop, 4-hop) plus
-loop monotonic improvement delta (Test D: dead-compute check).
-
-Typical Colab L4 Runtime (~0.5 - 0.8 Compute Units):
-    python experiments/exp2_testB_mhc_depth_buckets.py --steps 800 --batch-size 32
+Fits in <1.5 GB VRAM and runs in ~4 min on L4 (~8 min on T4):
+    python experiments/exp2_testB_mhc_depth_buckets.py --preset reasoning --steps 1200 --batch-size 64
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import torch
 
 from common import cosine_lr, get_autocast_dtype, get_best_device, make_optimizer, save_result_summary
-from continuum4.config import c4_micro, c4_tiny
+from continuum4.config import c4_micro, c4_reasoning, c4_tiny
 from continuum4.data import MultiHopReasoningGenerator
 from continuum4.diagnostics import count_parameters
 from continuum4.model import Continuum4Model
@@ -44,34 +45,41 @@ def eval_by_hop(
 ) -> Dict[str, float]:
     model.eval()
     amp_dtype = get_autocast_dtype(device)
-    scores: Dict[str, float] = {}
-    all_acc = []
+    correct_by_hop = {h: 0 for h in range(gen.min_hops, gen.max_hops + 1)}
+    total_by_hop = {h: 0 for h in range(gen.min_hops, gen.max_hops + 1)}
     mono_gains = []
 
-    for hops in range(gen.min_hops, gen.max_hops + 1):
-        correct = 0
-        total = 0
-        for _ in range(n_batches):
-            x, y, ans_pos = gen.next_batch(batch_size, device, fixed_hops=hops)
-            if amp_dtype is not None:
-                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-                    out = model(x, targets=y, return_diagnostics=True)
-            else:
+    for _ in range(n_batches):
+        x, y, ans_pos, q_hops = gen.next_batch(batch_size, device)
+        if amp_dtype is not None:
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
                 out = model(x, targets=y, return_diagnostics=True)
+        else:
+            out = model(x, targets=y, return_diagnostics=True)
 
-            b_idx = torch.arange(x.size(0), device=device)
-            preds = out.logits[b_idx, ans_pos].argmax(dim=-1)
-            gold = y[b_idx, ans_pos]
-            correct += int((preds == gold).sum().item())
-            total += x.size(0)
-            if "loop_monotonic_gain" in out.metrics:
-                mono_gains.append(out.metrics["loop_monotonic_gain"])
+        b_idx = torch.arange(x.size(0), device=device).unsqueeze(1).expand_as(ans_pos)
+        preds = out.logits[b_idx, ans_pos].argmax(dim=-1)
+        gold = y[b_idx, ans_pos]
+        valid = gold != -100
+        hits = (preds == gold) & valid
 
-        acc = 100.0 * correct / max(total, 1)
-        scores[f"acc_{hops}hop"] = round(acc, 2)
+        for h in correct_by_hop:
+            hm = (q_hops == h) & valid
+            correct_by_hop[h] += int((hits & hm).sum().item())
+            total_by_hop[h] += int(hm.sum().item())
+
+        if "loop_monotonic_gain" in out.metrics:
+            mono_gains.append(out.metrics["loop_monotonic_gain"])
+
+    scores: Dict[str, float] = {}
+    all_acc = []
+    for h in sorted(correct_by_hop):
+        acc = 100.0 * correct_by_hop[h] / max(total_by_hop[h], 1)
+        scores[f"acc_{h}hop"] = round(acc, 2)
         all_acc.append(acc)
 
     scores["acc_mean"] = round(sum(all_acc) / max(len(all_acc), 1), 2)
+    scores["acc_hard_3_4hop"] = round(0.5 * (scores.get("acc_3hop", 0.0) + scores.get("acc_4hop", 0.0)), 2)
     scores["loop_monotonic_gain"] = round(sum(mono_gains) / max(len(mono_gains), 1), 5) if mono_gains else 0.0
     return scores
 
@@ -88,17 +96,19 @@ def train_reasoning_arm(
 ) -> Dict[str, object]:
     amp_dtype = get_autocast_dtype(device)
     model = model.to(device)
-    opt = make_optimizer(model, lr=lr, weight_decay=0.05)
-    warmup = max(30, steps // 10)
+    opt = make_optimizer(model, lr=lr, weight_decay=0.02)
+    warmup = max(40, steps // 10)
+    log_every = max(steps // 4, 1)
     t0 = time.perf_counter()
 
+    model.train()
     for step in range(steps):
         cur_lr = cosine_lr(step, steps, lr, warmup_steps=warmup)
         for g in opt.param_groups:
             g["lr"] = cur_lr
         opt.zero_grad(set_to_none=True)
 
-        x, y, _ = train_gen.next_batch(batch_size, device)
+        x, y, _, _ = train_gen.next_batch(batch_size, device)
         if amp_dtype is not None:
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
                 out = model(x, targets=y)
@@ -110,7 +120,7 @@ def train_reasoning_arm(
         opt.step()
         model.post_optimizer_step()
 
-        if (step + 1) % max(steps // 4, 1) == 0 or step == steps - 1:
+        if (step + 1) % log_every == 0 or step == steps - 1:
             ev = eval_by_hop(model, val_gen, batch_size=batch_size, n_batches=6, device=device)
             print(
                 f"[{name}] step {step+1}/{steps} | ce={out.ce_loss.item():.3f} "
@@ -119,7 +129,7 @@ def train_reasoning_arm(
             )
             model.train()
 
-    final_ev = eval_by_hop(model, val_gen, batch_size=batch_size, n_batches=12, device=device)
+    final_ev = eval_by_hop(model, val_gen, batch_size=batch_size, n_batches=16, device=device)
     elapsed = time.perf_counter() - t0
     return {
         "params": count_parameters(model),
@@ -130,29 +140,31 @@ def train_reasoning_arm(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Experiment 2 (Kill-Tests B & D): mHC + Gap-Bucketed Recurrence")
-    parser.add_argument("--preset", choices=["tiny", "micro"], default="micro")
-    parser.add_argument("--steps", type=int, default=800)
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--seq-len", type=int, default=160)
-    parser.add_argument("--lr", type=float, default=6e-4)
+    parser.add_argument("--preset", choices=["tiny", "reasoning", "micro"], default="reasoning")
+    parser.add_argument("--steps", type=int, default=1200)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--seq-len", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=1.2e-3)
+    parser.add_argument("--trm-detach", action="store_true", help="Enable TRM detached loops instead of 4-step BPTT")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=str, default="runs/exp2_testB_summary.json")
     args = parser.parse_args()
 
     device = get_best_device()
     vocab_size = 256
-    train_gen = MultiHopReasoningGenerator(vocab_size=vocab_size, seq_len=args.seq_len, seed=args.seed)
-    val_gen = MultiHopReasoningGenerator(vocab_size=vocab_size, seq_len=args.seq_len, seed=args.seed + 500)
+    train_gen = MultiHopReasoningGenerator(vocab_size=vocab_size, seq_len=args.seq_len, n_nodes=16, n_queries=12, seed=args.seed)
+    val_gen = MultiHopReasoningGenerator(vocab_size=vocab_size, seq_len=args.seq_len, n_nodes=16, n_queries=12, seed=args.seed + 500)
 
     def mk(**kw):
-        fn = c4_tiny if args.preset == "tiny" else c4_micro
+        fn = {"tiny": c4_tiny, "reasoning": c4_reasoning, "micro": c4_micro}[args.preset]
         return fn(
             vocab_size=vocab_size,
             max_seq_len=args.seq_len,
             phase=2,
-            use_dynamic_chunking=False,  # Isolate Pillar 2 + Pillar 4 cleanly on exact graph reasoning tokens
+            use_dynamic_chunking=False,
             use_ulacet_memory=False,
-            engram_table_size=2048,
+            trm_detached_loops=args.trm_detach,
+            loop_target_fracs=(1.0, 0.70, 0.50, 0.35),
             **kw,
         )
 
@@ -168,24 +180,28 @@ def main() -> None:
     for name, cfg in arms:
         torch.manual_seed(args.seed)
         model = Continuum4Model(cfg)
-        print(f"\n--- Arm: {name} ---")
+        pc = count_parameters(model)
+        print(f"\n--- Arm: {name} | active={pc['active_neural_params']/1e6:.2f}M (chance=6.25%) ---")
         results[name] = train_reasoning_arm(name, model, train_gen, val_gen, args.steps, args.batch_size, args.lr, device)
         del model
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
     gap_acc = results["C4-GapBucketed-mHC"]["eval"]["acc_mean"]
+    uni_acc = results["C4-Uniform-4Loops"]["eval"]["acc_mean"]
     loop1_acc = results["Loop1-Control"]["eval"]["acc_mean"]
     mor_acc = results["C4-Learned-MoR"]["eval"]["acc_mean"]
     nomhc_acc = results["C4-GapBucketed-NoMHC"]["eval"]["acc_mean"]
 
     verdict = {
         "test": "Test_B_and_D_mHC_GapBucketed_Depth",
+        "chance_acc_pct": 6.25,
+        "uniform4_vs_loop1_gain_pts": round(uni_acc - loop1_acc, 2),
         "gap_vs_loop1_gain_pts": round(gap_acc - loop1_acc, 2),
         "gap_vs_learned_mor_pts": round(gap_acc - mor_acc, 2),
         "mhc_vs_nomhc_pts": round(gap_acc - nomhc_acc, 2),
-        "passed_test_D_no_dead_compute": (gap_acc - loop1_acc) >= 1.0,
-        "passed_test_B_gap_competitive_with_mor": (gap_acc - mor_acc) >= -1.0,
+        "passed_test_D_no_dead_compute": (gap_acc - loop1_acc) >= 3.0,
+        "passed_test_B_gap_competitive_with_mor": (gap_acc - mor_acc) >= -2.0,
     }
 
     summary = {
