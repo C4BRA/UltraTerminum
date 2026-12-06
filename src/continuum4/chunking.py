@@ -158,22 +158,24 @@ class DynamicConceptChunker(nn.Module):
         # 1. Exact vectorized causal EMA smoothing along concept axis (zero overflow):
         #    c_bar_tau = p_tau * c_tilde_tau + (1 - p_tau) * c_bar_{tau - 1}
         #    => c_bar_tau = sum_{j<=tau} exp(Q_tau - Q_j) * p_j * c_tilde_j, where Q_tau = sum_{r=1}^tau log(1 - p_r) <= 0
-        p_f = packet.concept_probs.float().clamp(1e-5, 1.0 - 1e-5)  # (B, M_max)
-        p_eff = p_f.clone()
-        p_eff[:, 0] = 1.0  # First concept always starts clean
+        dev_type = refined_concepts.device.type if refined_concepts.device.type in ("cuda", "cpu") else "cpu"
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            p_f = packet.concept_probs.float().clamp(1e-5, 1.0 - 1e-5)  # (B, M_max)
+            p_eff = p_f.clone()
+            p_eff[:, 0] = 1.0  # First concept always starts clean
 
-        log_1mp = torch.log((1.0 - p_f).clamp_min(1e-6))
-        log_1mp[:, 0] = 0.0
-        Q = torch.cumsum(log_1mp, dim=1)  # (B, M_max), strictly <= 0
+            log_1mp = torch.log((1.0 - p_f).clamp_min(1e-6))
+            log_1mp[:, 0] = 0.0
+            Q = torch.cumsum(log_1mp, dim=1)  # (B, M_max), strictly <= 0
 
-        tril = torch.tril(torch.ones((m_max, m_max), device=refined_concepts.device, dtype=torch.bool))
-        q_diff = Q.unsqueeze(2) - Q.unsqueeze(1)  # Q_tau - Q_j <= 0 for j <= tau
-        W = torch.where(
-            tril.unsqueeze(0),
-            torch.exp(q_diff.clamp(max=0.0)) * p_eff.unsqueeze(1),
-            torch.zeros((), device=refined_concepts.device, dtype=torch.float32),
-        )
-        c_bar = torch.bmm(W.to(refined_concepts.dtype), refined_concepts)  # (B, M_max, D_model)
+            tril = torch.tril(torch.ones((m_max, m_max), device=refined_concepts.device, dtype=torch.bool))
+            q_diff = Q.unsqueeze(2) - Q.unsqueeze(1)  # Q_tau - Q_j <= 0 for j <= tau
+            W = torch.where(
+                tril.unsqueeze(0),
+                torch.exp(q_diff.clamp(max=0.0)) * p_eff.unsqueeze(1),
+                torch.zeros((), device=refined_concepts.device, dtype=torch.float32),
+            )
+            c_bar = torch.bmm(W, refined_concepts.float()).to(refined_concepts.dtype)  # (B, M_max, D_model)
 
         # 2. Causal broadcast: each token t reads ONLY concept_id[b, t] (boundary <= t)
         idx = packet.concept_id_per_tok.unsqueeze(-1).expand(-1, -1, d)  # (B, T, D_model)

@@ -44,6 +44,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--eval-every", type=int, default=150)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--skip-arms", type=str, default="", help="Comma-separated arm names to skip")
     parser.add_argument("--out", type=str, default="runs/exp1_testA_summary.json")
     args = parser.parse_args()
 
@@ -75,8 +76,13 @@ def main() -> None:
         ),
     ]
 
+    skip_set = {s.strip() for s in args.skip_arms.split(",") if s.strip()}
     results = {}
     for name, model in arms:
+        if name in skip_set:
+            print(f"\n--- Skipping arm: {name} ---")
+            del model
+            continue
         torch.manual_seed(args.seed)
         params = count_parameters(model)
         print(
@@ -103,12 +109,15 @@ def main() -> None:
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    verdict = evaluate_test_a_verdict(
-        baseline_val_ppl=results["Baseline-MoE"]["final"]["val_ppl"],
-        c4_nosig_val_ppl=results["C4-Phase1-NoSIGReg"]["final"]["val_ppl"],
-        c4_sigreg_val_ppl=results["C4-Phase1-SIGReg-WM"]["final"]["val_ppl"],
-        c4_sigreg_eff_rank_ratio=results["C4-Phase1-SIGReg-WM"]["final"].get("effective_rank_ratio", 0.0),
-    )
+    if all(k in results for k in ("Baseline-MoE", "C4-Phase1-NoSIGReg", "C4-Phase1-SIGReg-WM")):
+        verdict = evaluate_test_a_verdict(
+            baseline_val_ppl=results["Baseline-MoE"]["final"]["val_ppl"],
+            c4_nosig_val_ppl=results["C4-Phase1-NoSIGReg"]["final"]["val_ppl"],
+            c4_sigreg_val_ppl=results["C4-Phase1-SIGReg-WM"]["final"]["val_ppl"],
+            c4_sigreg_eff_rank_ratio=results["C4-Phase1-SIGReg-WM"]["final"].get("effective_rank_ratio", 0.0),
+        )
+    else:
+        verdict = {"test": "Test_A_SIGReg_vs_CE", "status": "partial_run", "completed_arms": list(results.keys())}
 
     summary = {
         "experiment": "Exp1_KillTestA_SIGReg_vs_CE",

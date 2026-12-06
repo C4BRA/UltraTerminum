@@ -58,35 +58,37 @@ class SIGRegLoss(nn.Module):
         Returns:
             Scalar float32 loss tensor.
         """
-        # Always compute characteristic function quadrature in float32 for precision
-        z_f = z.float()
-        if mask is not None:
-            valid = mask.bool().reshape(-1)
-            z_flat = z_f.reshape(-1, z_f.shape[-1])[valid]
-        else:
-            z_flat = z_f.reshape(-1, z_f.shape[-1])
+        # Always disable autocast inside Epps-Pulley quadrature so matmul/cos/sin stay true float32
+        dev_type = z.device.type if z.device.type in ("cuda", "cpu") else "cpu"
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            z_f = z.float()
+            if mask is not None:
+                valid = mask.bool().reshape(-1)
+                z_flat = z_f.reshape(-1, z_f.shape[-1])[valid]
+            else:
+                z_flat = z_f.reshape(-1, z_f.shape[-1])
 
-        n_samples, dim = z_flat.shape
-        if n_samples < 4:
-            return z_flat.new_zeros(())
+            n_samples, dim = z_flat.shape
+            if n_samples < 4:
+                return z_flat.new_zeros(())
 
-        # Sample M random unit directions on S^(D-1)
-        u = torch.randn(self.num_slices, dim, device=z_flat.device, dtype=torch.float32)
-        u = u / u.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+            # Sample M random unit directions on S^(D-1)
+            u = torch.randn(self.num_slices, dim, device=z_flat.device, dtype=torch.float32)
+            u = u / u.norm(dim=-1, keepdim=True).clamp_min(1e-8)
 
-        # 1D projections: (M, N)
-        proj = torch.matmul(u, z_flat.transpose(0, 1))
+            # 1D projections: (M, N)
+            proj = torch.matmul(u, z_flat.transpose(0, 1))
 
-        # Empirical characteristic function across frequency grid t_nodes: (M, N, K) -> (M, K)
-        angles = proj.unsqueeze(-1) * self.t_nodes.view(1, 1, -1)
-        ecf_real = torch.cos(angles).mean(dim=1)
-        ecf_imag = torch.sin(angles).mean(dim=1)
+            # Empirical characteristic function across frequency grid t_nodes: (M, N, K) -> (M, K)
+            angles = proj.unsqueeze(-1) * self.t_nodes.view(1, 1, -1)
+            ecf_real = torch.cos(angles).mean(dim=1)
+            ecf_imag = torch.sin(angles).mean(dim=1)
 
-        diff_real = ecf_real - self.target_cf.view(1, -1)
-        integrand = diff_real.square() + ecf_imag.square()
+            diff_real = ecf_real - self.target_cf.view(1, -1)
+            integrand = diff_real.square() + ecf_imag.square()
 
-        ep_per_slice = (integrand * self.quad_weights.view(1, -1)).sum(dim=-1)
-        return ep_per_slice.mean()
+            ep_per_slice = (integrand * self.quad_weights.view(1, -1)).sum(dim=-1)
+            return ep_per_slice.mean()
 
 
 @torch.no_grad()
@@ -102,45 +104,47 @@ def compute_collapse_diagnostics(
         - mean_norm_ratio (||z|| / sqrt(D)) -> ~1.0
         - off_diag_cov_rms -> close to 0
     """
-    z_f = z.detach().float()
-    if mask is not None:
-        z_flat = z_f.reshape(-1, z_f.shape[-1])[mask.bool().reshape(-1)]
-    else:
-        z_flat = z_f.reshape(-1, z_f.shape[-1])
+    dev_type = z.device.type if z.device.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        z_f = z.detach().float()
+        if mask is not None:
+            z_flat = z_f.reshape(-1, z_f.shape[-1])[mask.bool().reshape(-1)]
+        else:
+            z_flat = z_f.reshape(-1, z_f.shape[-1])
 
-    n, d = z_flat.shape
-    if n < 4:
-        return {
-            "effective_rank": 0.0,
-            "effective_rank_ratio": 0.0,
-            "mean_var": 0.0,
-            "mean_norm_ratio": 0.0,
-            "off_diag_cov_rms": 0.0,
-        }
+        n, d = z_flat.shape
+        if n < 4:
+            return {
+                "effective_rank": 0.0,
+                "effective_rank_ratio": 0.0,
+                "mean_var": 0.0,
+                "mean_norm_ratio": 0.0,
+                "off_diag_cov_rms": 0.0,
+            }
 
-    # Subsample if huge for cheap diagnostics
-    if n > 2048:
-        idx = torch.randperm(n, device=z_flat.device)[:2048]
-        z_flat = z_flat[idx]
-        n = 2048
+        # Subsample if huge for cheap diagnostics
+        if n > 2048:
+            idx = torch.randperm(n, device=z_flat.device)[:2048]
+            z_flat = z_flat[idx]
+            n = 2048
 
-    mean = z_flat.mean(dim=0, keepdim=True)
-    centered = z_flat - mean
-    cov = (centered.T @ centered) / max(n - 1, 1)
+        mean = z_flat.mean(dim=0, keepdim=True)
+        centered = z_flat - mean
+        cov = torch.matmul(centered.T, centered).float() / max(n - 1, 1)
 
-    diag = torch.diagonal(cov)
-    mean_var = float(diag.mean().item())
-    off_diag = cov - torch.diag(diag)
-    off_diag_rms = float(off_diag.square().mean().sqrt().item())
+        diag = torch.diagonal(cov)
+        mean_var = float(diag.mean().item())
+        off_diag = cov - torch.diag(diag)
+        off_diag_rms = float(off_diag.square().mean().sqrt().item())
 
-    # Effective rank = exp(entropy of normalized eigenvalues)
-    eigvals = torch.linalg.eigvalsh(cov).clamp_min(1e-12)
-    probs = eigvals / eigvals.sum()
-    entropy = -(probs * probs.log()).sum()
-    eff_rank = float(torch.exp(entropy).item())
-    eff_rank_ratio = eff_rank / float(d)
+        # Effective rank = exp(entropy of normalized eigenvalues) — always true FP32
+        eigvals = torch.linalg.eigvalsh(cov.float()).clamp_min(1e-12)
+        probs = eigvals / eigvals.sum()
+        entropy = -(probs * probs.log()).sum()
+        eff_rank = float(torch.exp(entropy).item())
+        eff_rank_ratio = eff_rank / float(d)
 
-    mean_norm_ratio = float((z_flat.norm(dim=-1).mean() / (d ** 0.5)).item())
+        mean_norm_ratio = float((z_flat.norm(dim=-1).mean() / (d ** 0.5)).item())
 
     return {
         "effective_rank": eff_rank,

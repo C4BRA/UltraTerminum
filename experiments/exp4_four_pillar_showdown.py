@@ -156,6 +156,7 @@ def main() -> None:
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--skip-arms", type=str, default="", help="Comma-separated arm names to skip")
     parser.add_argument("--out", type=str, default="runs/exp4_showdown_summary.json")
     args = parser.parse_args()
 
@@ -174,8 +175,12 @@ def main() -> None:
         kda_cfg = baseline_micro("kda_moe", vocab_size=vocab_size, max_seq_len=args.seq_len)
         c4_cfg = c4_micro(vocab_size=vocab_size, max_seq_len=args.seq_len, phase=1)
 
+    skip_set = {s.strip() for s in args.skip_arms.split(",") if s.strip()}
     results = {}
     for name, cfg in [("Baseline-Transformer-MoE", tf_cfg), ("Baseline-KDA-MoE", kda_cfg)]:
+        if name in skip_set:
+            print(f"\n--- Skipping arm: {name} ---")
+            continue
         torch.manual_seed(args.seed)
         m = BaselineMoEModel(cfg)
         params = count_parameters(m)
@@ -190,12 +195,13 @@ def main() -> None:
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    torch.manual_seed(args.seed)
-    c4_model = Continuum4Model(c4_cfg)
-    results["Continuum-4-Full"] = train_c4_progressive_awakening(
-        c4_model, train_b, val_b, total_steps=args.steps, batch_size=args.batch_size,
-        grad_accum=args.grad_accum, lr=args.lr, device=device,
-    )
+    if "Continuum-4-Full" not in skip_set:
+        torch.manual_seed(args.seed)
+        c4_model = Continuum4Model(c4_cfg)
+        results["Continuum-4-Full"] = train_c4_progressive_awakening(
+            c4_model, train_b, val_b, total_steps=args.steps, batch_size=args.batch_size,
+            grad_accum=args.grad_accum, lr=args.lr, device=device,
+        )
 
     summary = {
         "experiment": "Exp4_Full_Four_Pillar_Showdown",

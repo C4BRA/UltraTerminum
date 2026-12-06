@@ -40,7 +40,7 @@ class C4Config:
     n_codec_dec_layers: int = 2
     codec_n_heads: int = 6
     codec_swa_window: int = 128
-    kda_chunk_size: int = 64
+    kda_chunk_size: int = 32
     engram_table_size: int = 32768
     engram_d_emb: int = 64
     engram_n_heads: int = 4  # 2 bigram + 2 trigram hash heads
@@ -119,7 +119,7 @@ class BaselineConfig:
     moe_top_k: int = 2
     moe_expert_dim: int = 768
     moe_bias_lr: float = 0.005
-    kda_chunk_size: int = 64
+    kda_chunk_size: int = 32
     kda_hybrid_ratio: int = 3  # 3 KDA layers : 1 full causal attention layer
     dropout: float = 0.0
     rms_norm_eps: float = 1e-6
@@ -175,7 +175,7 @@ def c4_micro(**overrides) -> C4Config:
         n_codec_dec_layers=2,
         codec_n_heads=6,
         codec_swa_window=128,
-        kda_chunk_size=64,
+        kda_chunk_size=32,
         engram_table_size=32768,
         engram_d_emb=64,
         engram_n_heads=4,
@@ -210,7 +210,7 @@ def c4_nano(**overrides) -> C4Config:
         n_codec_dec_layers=4,
         codec_n_heads=8,
         codec_swa_window=256,
-        kda_chunk_size=64,
+        kda_chunk_size=32,
         engram_table_size=131072,
         engram_d_emb=96,
         engram_n_heads=4,

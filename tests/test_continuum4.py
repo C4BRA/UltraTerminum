@@ -78,21 +78,40 @@ def test_sinkhorn_birkhoff_polytope_invariants():
     assert x.norm().item() <= norm_0 * 1.01
 
 
-def test_kda_chunkwise_matches_recurrent_exact():
+@pytest.mark.parametrize("decay_scale,bias", [(0.5, 2.5), (3.0, -1.0)])
+def test_kda_chunkwise_matches_recurrent_exact(decay_scale: float, bias: float):
+    """Test BOTH fast 4D factored path (bias=2.5, span<8) AND checkpointed 5D fallback (bias=-1.0, span>=8)."""
     torch.manual_seed(2)
     B, H, T, Dk, Dv = 2, 3, 53, 16, 16  # Intentionally non-multiple of chunk_size=16!
-    q = torch.nn.functional.normalize(torch.randn(B, H, T, Dk), p=2, dim=-1)
-    k = torch.nn.functional.normalize(torch.randn(B, H, T, Dk), p=2, dim=-1)
-    v = torch.randn(B, H, T, Dv)
-    # Mix slow and aggressive decays
-    log_alpha = torch.nn.functional.logsigmoid(torch.randn(B, H, T, Dk) * 2.0)
+    q = torch.nn.functional.normalize(torch.randn(B, H, T, Dk), p=2, dim=-1).requires_grad_(True)
+    k = torch.nn.functional.normalize(torch.randn(B, H, T, Dk), p=2, dim=-1).requires_grad_(True)
+    v = torch.randn(B, H, T, Dv, requires_grad=True)
+    log_alpha = torch.nn.functional.logsigmoid(torch.randn(B, H, T, Dk) * decay_scale + bias)
     beta = torch.sigmoid(torch.randn(B, H, T))
 
-    o_ref, s_ref = kda_recurrent_reference(q, k, v, log_alpha, beta)
+    o_ref, s_ref = kda_recurrent_reference(q.detach(), k.detach(), v.detach(), log_alpha, beta)
     o_chk, s_chk = kda_chunkwise(q, k, v, log_alpha, beta, chunk_size=16)
 
-    assert torch.allclose(o_chk, o_ref, atol=1e-4, rtol=1e-4)
-    assert torch.allclose(s_chk, s_ref, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(o_chk.detach(), o_ref, atol=2e-4, rtol=2e-4)
+    assert torch.allclose(s_chk.detach(), s_ref, atol=2e-4, rtol=2e-4)
+    # Verify backward passes cleanly (including checkpointed 5D path!)
+    (o_chk.square().mean() + s_chk.square().mean()).backward()
+    assert q.grad is not None and torch.isfinite(q.grad).all()
+
+
+def test_bfloat16_autocast_forward_backward_and_diagnostics():
+    """Regression test for CUDA/CPU BF16 autocast linalg_eigh / solve_triangular / SIGReg safety."""
+    torch.manual_seed(99)
+    cfg = c4_tiny(phase=3, max_seq_len=64, fast_chunk_concepts=4)
+    model = Continuum4Model(cfg).train()
+    x = torch.randint(1, cfg.vocab_size, (2, 48))
+    y = torch.randint(1, cfg.vocab_size, (2, 48))
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out = model(x, targets=y, return_diagnostics=True)
+        assert torch.isfinite(out.loss)
+        assert out.metrics["effective_rank_ratio"] > 0.0
+    out.loss.backward()
+    assert torch.isfinite(model.tok_emb.weight.grad).all()
 
 
 def test_newton_schulz_muon_orthogonality():

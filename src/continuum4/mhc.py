@@ -52,11 +52,13 @@ def sinkhorn_knopp(
         - Every row and every column sums to 1
         - Spectral norm ||P||_2 <= 1 (strictly non-expansive across arbitrary depth loops)
     """
-    log_m = logit_cap * torch.tanh(logits.float() / logit_cap)
-    for _ in range(n_iters):
-        log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
-        log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
-    return torch.exp(log_m).to(logits.dtype)
+    dev_type = logits.device.type if logits.device.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        log_m = logit_cap * torch.tanh(logits.float() / logit_cap)
+        for _ in range(n_iters):
+            log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
+            log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
+        return torch.exp(log_m).to(logits.dtype)
 
 
 class IterAdaLN(nn.Module):
