@@ -45,6 +45,7 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=150)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--skip-arms", type=str, default="", help="Comma-separated arm names to skip")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile(dynamic=True) on CUDA")
     parser.add_argument("--out", type=str, default="runs/exp1_testA_summary.json")
     args = parser.parse_args()
 
@@ -101,6 +102,7 @@ def main() -> None:
             eval_every=args.eval_every,
             device=device,
             label=name,
+            compile_model=args.compile,
         )
         res["params"] = params
         results[name] = res

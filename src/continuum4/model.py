@@ -334,9 +334,34 @@ class MultiHorizonWorldHead(nn.Module):
 # Complete Continuum-4 (C4) Model
 # ===========================================================================
 
+def _chunked_lm_cross_entropy(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    chunk_tokens: int = 1024,
+) -> torch.Tensor:
+    """Exact cross-entropy without materializing a massive (B*T, vocab) float32 logits tensor."""
+    h_flat = hidden.reshape(-1, hidden.shape[-1])
+    t_flat = targets.reshape(-1)
+    n_tok = h_flat.shape[0]
+    if n_tok <= chunk_tokens:
+        logits = F.linear(h_flat, weight)
+        return F.cross_entropy(logits, t_flat, ignore_index=-100)
+
+    loss_sum = hidden.new_zeros((), dtype=torch.float32)
+    valid_sum = hidden.new_zeros((), dtype=torch.float32)
+    for start in range(0, n_tok, chunk_tokens):
+        end = min(start + chunk_tokens, n_tok)
+        tc = t_flat[start:end]
+        lc = F.linear(h_flat[start:end], weight)
+        loss_sum = loss_sum + F.cross_entropy(lc, tc, ignore_index=-100, reduction="sum").float()
+        valid_sum = valid_sum + (tc != -100).float().sum()
+    return loss_sum / valid_sum.clamp_min(1.0)
+
+
 @dataclass
 class C4Output:
-    logits: torch.Tensor
+    logits: Optional[torch.Tensor]
     loss: Optional[torch.Tensor] = None
     ce_loss: Optional[torch.Tensor] = None
     world_loss: Optional[torch.Tensor] = None
@@ -480,12 +505,11 @@ class Continuum4Model(nn.Module):
                 continue
             p_slice = pred[:, :-delta, :]
             t_slice = targets[:, delta:, :].detach() if self.cfg.world_detach_target else targets[:, delta:, :]
-            valid = concept_mask[:, :-delta] & concept_mask[:, delta:]
-            if valid.any():
-                mse = (p_slice - t_slice).float().square().mean(dim=-1)
-                loss_d = (mse * valid.float()).sum() / valid.float().sum().clamp_min(1.0)
-                total = total + w * loss_d
-                weight_sum += w
+            valid_f = (concept_mask[:, :-delta] & concept_mask[:, delta:]).float()
+            mse = (p_slice - t_slice).float().square().mean(dim=-1)
+            loss_d = (mse * valid_f).sum() / valid_f.sum().clamp_min(1.0)
+            total = total + w * loss_d
+            weight_sum += w
         return total / max(weight_sum, 1.0)
 
     def _run_core_chunk(
@@ -565,6 +589,8 @@ class Continuum4Model(nn.Module):
         targets: Optional[torch.Tensor] = None,
         fast_state: Optional[ULaCETState] = None,
         return_diagnostics: bool = False,
+        return_concepts_only: bool = False,
+        need_logits: bool = True,
         unbounded_threshold: Optional[float] = None,
     ) -> C4Output:
         b, t = input_ids.shape
@@ -595,13 +621,12 @@ class Continuum4Model(nn.Module):
         predictive_gap = concepts - c_hat_slow  # (B, M, D_model)
         surprise = predictive_gap.detach().float().norm(dim=-1) / (self.cfg.d_model ** 0.5)  # (B, M)
 
-        # Slow-prior next-concept prediction loss (trains slow prior to track predictable dynamics)
+        # Slow-prior next-concept prediction loss (no .any() host sync!)
         slow_prior_loss = concepts.new_zeros(())
         if m_total > 1:
-            sp_valid = c_mask[:, 1:]
-            if sp_valid.any():
-                sp_mse = (c_hat_slow[:, 1:, :] - concepts[:, 1:, :].detach()).float().square().mean(dim=-1)
-                slow_prior_loss = (sp_mse * sp_valid.float()).sum() / sp_valid.float().sum().clamp_min(1.0)
+            sp_valid = c_mask[:, 1:].float()
+            sp_mse = (c_hat_slow[:, 1:, :] - concepts[:, 1:, :].detach()).float().square().mean(dim=-1)
+            slow_prior_loss = (sp_mse * sp_valid).sum() / sp_valid.sum().clamp_min(1.0)
 
         # ------------------------------------------------------------------
         # Tier 1 Cognitive Core (chunked along concept axis for uLaCET-MoE!)
@@ -651,6 +676,7 @@ class Continuum4Model(nn.Module):
                         surprise_weights=s_gate,
                         state=fast_state,
                         valid_mask=m_sub,
+                        return_diagnostics=return_diagnostics,
                     )
 
             refined_concepts = torch.cat(refined_chunks, dim=1)
@@ -673,25 +699,33 @@ class Continuum4Model(nn.Module):
         h_dec = self.chunker.dechunk(core_for_dec, packet, h)
         for blk in self.dec_blocks:
             h_dec = blk(h_dec)
-        logits = self.lm_head(self.final_norm(h_dec))
+        h_final = self.final_norm(h_dec)
 
         # ------------------------------------------------------------------
-        # Losses & Telemetry
+        # Losses & Telemetry (ZERO .item() host syncs unless return_diagnostics!)
         # ------------------------------------------------------------------
-        metrics: Dict[str, float] = {
-            "compression_ratio": packet.compression_ratio,
-            "mean_surprise": float((surprise * c_mask.float()).sum().item() / max(float(c_mask.sum().item()), 1.0)),
-            **ulacet_diag,
-        }
+        metrics: Dict[str, float] = {}
+        if return_diagnostics:
+            metrics["compression_ratio"] = float(packet.compression_ratio.item())
+            metrics["mean_surprise"] = float(
+                ((surprise * c_mask.float()).sum() / c_mask.float().sum().clamp_min(1.0)).item()
+            )
+            metrics.update(ulacet_diag)
 
         if targets is None:
+            logits = self.lm_head(h_final)
             return C4Output(logits=logits, fast_state=fast_state, metrics=metrics)
 
-        ce_loss = F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),
-            targets.reshape(-1),
-            ignore_index=-100,
-        )
+        if need_logits:
+            logits = self.lm_head(h_final)
+            ce_loss = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)),
+                targets.reshape(-1),
+                ignore_index=-100,
+            )
+        else:
+            logits = None
+            ce_loss = _chunked_lm_cross_entropy(h_final, self.lm_head.weight, targets)
 
         # Pillar 3: Collapse-Free SIGReg + Multi-Horizon World Prediction
         sigreg_loss = (
@@ -703,19 +737,20 @@ class Continuum4Model(nn.Module):
             else ce_loss.new_zeros(())
         )
 
-        # Pillar 2: TRM Deep Improvement Supervision across loops (prevents dead compute!)
+        # Pillar 2: TRM Deep Improvement Supervision across loops (no .any() host sync!)
         improvement_loss = ce_loss.new_zeros(())
         if n_loops > 1 and self.cfg.use_world_model and m_total > 1:
-            valid_1 = c_mask[:, :-1] & c_mask[:, 1:]
-            if valid_1.any():
-                loop_mses = []
-                for li, pred_1 in enumerate(step1_per_loop):
-                    mse_l = (pred_1[:, :-1, :] - concepts[:, 1:, :].detach()).float().square().mean(dim=-1)
-                    mse_mean = (mse_l * valid_1.float()).sum() / valid_1.float().sum().clamp_min(1.0)
-                    loop_mses.append(mse_mean)
+            valid_1 = (c_mask[:, :-1] & c_mask[:, 1:]).float()
+            denom_1 = valid_1.sum().clamp_min(1.0)
+            loop_mses = []
+            for li, pred_1 in enumerate(step1_per_loop):
+                mse_l = (pred_1[:, :-1, :] - concepts[:, 1:, :].detach()).float().square().mean(dim=-1)
+                mse_mean = (mse_l * valid_1).sum() / denom_1
+                loop_mses.append(mse_mean)
+                if return_diagnostics:
                     metrics[f"loop{li}_world_mse"] = float(mse_mean.item())
-                # Penalize failure to improve over loop 0 + encourage final loop accuracy
-                improvement_loss = loop_mses[-1] + F.relu(loop_mses[-1] - loop_mses[0].detach())
+            improvement_loss = loop_mses[-1] + F.relu(loop_mses[-1] - loop_mses[0].detach())
+            if return_diagnostics:
                 metrics["loop_monotonic_gain"] = float((loop_mses[0] - loop_mses[-1]).item())
 
         ratio_loss = packet.ratio_loss if self.cfg.use_dynamic_chunking else ce_loss.new_zeros(())
@@ -734,6 +769,14 @@ class Continuum4Model(nn.Module):
             concepts_for_diag = concepts.detach()[c_mask.bool()].cpu()
             if fast_state is not None:
                 metrics["fast_state_mb_per_seq"] = fast_state.bytes_per_sequence() / (1024.0 * 1024.0)
+        elif return_concepts_only:
+            metrics["compression_ratio"] = float(packet.compression_ratio.item())
+            metrics["mean_surprise"] = float(
+                ((surprise * c_mask.float()).sum() / c_mask.float().sum().clamp_min(1.0)).item()
+            )
+            concepts_for_diag = concepts.detach()[c_mask.bool()].cpu()
+            if fast_state is not None:
+                metrics["fast_state_mb_per_seq"] = fast_state.bytes_per_sequence() / (1024.0 * 1024.0)
 
         return C4Output(
             logits=logits,
@@ -749,24 +792,25 @@ class Continuum4Model(nn.Module):
         )
 
     @torch.no_grad()
-    def post_optimizer_step(self) -> Dict[str, float]:
-        """Execute all out-of-graph primal-dual load-balancing & depth-threshold updates."""
+    def post_optimizer_step(self, return_metrics: bool = False) -> Dict[str, float]:
+        """Execute all out-of-graph primal-dual updates purely on-device (zero .item() unless logging!)."""
         stats: Dict[str, float] = {}
         cvs = []
         dead = 0.0
         for layer in self.core_layers:
-            m = layer.moe.update_load_balance_biases()
-            cvs.append(m["load_cv"])
-            dead += m["dead_experts"]
-        if cvs:
+            m = layer.moe.update_load_balance_biases(return_metrics=return_metrics)
+            if return_metrics:
+                cvs.append(m["load_cv"])
+                dead += m["dead_experts"]
+        if return_metrics and cvs:
             stats["moe_load_cv"] = sum(cvs) / len(cvs)
             stats["moe_dead_experts"] = dead
 
         if self.cfg.active_loops_for_phase() > 1:
-            stats.update(self.depth_router.update_thresholds())
+            stats.update(self.depth_router.update_thresholds(return_metrics=return_metrics))
 
         if self.fast_pool is not None and self.cfg.ulacet_enabled_for_phase():
-            stats.update(self.fast_pool.update_load_balance_biases())
+            stats.update(self.fast_pool.update_load_balance_biases(return_metrics=return_metrics))
         return stats
 
 
@@ -829,20 +873,27 @@ class BaselineMoEModel(nn.Module):
         self,
         input_ids: torch.Tensor,
         targets: Optional[torch.Tensor] = None,
+        need_logits: bool = True,
         **kwargs,
     ) -> C4Output:
         h = self.tok_emb(input_ids)
         for blk in self.blocks:
             h = blk(h)
-        logits = self.lm_head(self.final_norm(h))
+        h_final = self.final_norm(h)
         if targets is None:
-            return C4Output(logits=logits)
-        ce_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-100)
-        return C4Output(logits=logits, loss=ce_loss, ce_loss=ce_loss)
+            return C4Output(logits=self.lm_head(h_final))
+        if need_logits:
+            logits = self.lm_head(h_final)
+            ce_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-100)
+            return C4Output(logits=logits, loss=ce_loss, ce_loss=ce_loss)
+        ce_loss = _chunked_lm_cross_entropy(h_final, self.lm_head.weight, targets)
+        return C4Output(logits=None, loss=ce_loss, ce_loss=ce_loss)
 
     @torch.no_grad()
-    def post_optimizer_step(self) -> Dict[str, float]:
+    def post_optimizer_step(self, return_metrics: bool = False) -> Dict[str, float]:
         cvs = []
         for blk in self.blocks:
-            cvs.append(blk.moe.update_load_balance_biases()["load_cv"])
-        return {"moe_load_cv": sum(cvs) / max(len(cvs), 1)}
+            m = blk.moe.update_load_balance_biases(return_metrics=return_metrics)
+            if return_metrics:
+                cvs.append(m["load_cv"])
+        return {"moe_load_cv": sum(cvs) / max(len(cvs), 1)} if return_metrics else {}

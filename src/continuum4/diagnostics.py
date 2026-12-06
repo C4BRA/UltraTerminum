@@ -21,7 +21,11 @@ def count_parameters(model: nn.Module) -> Dict[str, int]:
     # Estimate active parameters per forward pass (accounting for MoE top-k sparsity)
     inactive_routed = 0
     for mod in model.modules():
-        if hasattr(mod, "routed_experts") and hasattr(mod, "top_k") and hasattr(mod, "n_routed_experts"):
+        if hasattr(mod, "routed_param_count") and hasattr(mod, "top_k") and hasattr(mod, "n_routed_experts"):
+            routed_params = mod.routed_param_count()
+            frac_inactive = max(0.0, 1.0 - (mod.top_k / max(mod.n_routed_experts, 1)))
+            inactive_routed += int(routed_params * frac_inactive)
+        elif hasattr(mod, "routed_experts") and hasattr(mod, "top_k") and hasattr(mod, "n_routed_experts"):
             routed_params = sum(p.numel() for p in mod.routed_experts.parameters())
             frac_inactive = max(0.0, 1.0 - (mod.top_k / max(mod.n_routed_experts, 1)))
             inactive_routed += int(routed_params * frac_inactive)

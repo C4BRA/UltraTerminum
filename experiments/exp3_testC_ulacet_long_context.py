@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import torch
 
-from common import cosine_lr, get_autocast_dtype, get_best_device, make_optimizer, save_result_summary
+from common import cosine_lr, enable_fast_cuda_math, get_autocast_dtype, get_best_device, make_optimizer, save_result_summary
 from continuum4.config import c4_micro, c4_reasoning, c4_tiny
 from continuum4.data import MultiChunkRulerGenerator
 from continuum4.diagnostics import count_parameters
@@ -45,6 +45,7 @@ def eval_seam_profile(
     device: torch.device,
 ) -> Dict[str, float]:
     model.eval()
+    enable_fast_cuda_math(device)
     amp_dtype = get_autocast_dtype(device)
     correct_z = [0, 0, 0, 0]
     total_z = [0, 0, 0, 0]
@@ -93,6 +94,7 @@ def train_ruler_arm(
     lr: float,
     device: torch.device,
 ) -> Dict[str, object]:
+    enable_fast_cuda_math(device)
     amp_dtype = get_autocast_dtype(device)
     model = model.to(device)
     opt = make_optimizer(model, lr=lr, weight_decay=0.02)

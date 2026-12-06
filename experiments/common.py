@@ -30,25 +30,37 @@ def get_autocast_dtype(device: torch.device) -> Optional[torch.dtype]:
     return None
 
 
+def enable_fast_cuda_math(device: torch.device) -> None:
+    """Enable TF32 Tensor Cores on Ampere/Ada/Hopper GPUs (free ~2x on FP32 ops like KDA/SIGReg)."""
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+
 def make_optimizer(model: nn.Module, lr: float = 3e-4, weight_decay: float = 0.1) -> torch.optim.AdamW:
     decay, no_decay = [], []
     seen = set()
+    is_cuda = False
     for name, p in model.named_parameters():
         if not p.requires_grad or id(p) in seen:
             continue
         seen.add(id(p))
+        if p.is_cuda:
+            is_cuda = True
         if p.ndim < 2 or "norm" in name or "emb" in name or "tables" in name or "bias" in name:
             no_decay.append(p)
         else:
             decay.append(p)
+    kwargs: Dict[str, Any] = dict(lr=lr, betas=(0.9, 0.95), eps=1e-8)
+    if is_cuda:
+        kwargs["fused"] = True
     return torch.optim.AdamW(
         [
             {"params": decay, "weight_decay": weight_decay},
             {"params": no_decay, "weight_decay": 0.0},
         ],
-        lr=lr,
-        betas=(0.9, 0.95),
-        eps=1e-8,
+        **kwargs,
     )
 
 
@@ -72,29 +84,40 @@ def train_language_model(
     eval_batches: int = 16,
     device: Optional[torch.device] = None,
     label: str = "model",
+    compile_model: bool = False,
 ) -> Dict[str, Any]:
-    """Train a language model with BF16 autocast, cosine LR, and structured telemetry."""
+    """Train a language model with BF16 autocast, TF32, fused AdamW, chunked CE, and zero-sync loop."""
     device = device or get_best_device()
+    enable_fast_cuda_math(device)
     amp_dtype = get_autocast_dtype(device)
-    model = model.to(device)
-    optimizer = make_optimizer(model, lr=lr)
+    raw_model = model.to(device)
+    run_model: nn.Module = raw_model
+    if compile_model and device.type == "cuda":
+        try:
+            run_model = torch.compile(raw_model, dynamic=True)
+        except Exception as exc:
+            print(f"[{label}] torch.compile unavailable ({exc}); running eager.")
+            run_model = raw_model
+    optimizer = make_optimizer(raw_model, lr=lr)
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
     warmup = max(20, steps // 10)
     history = []
-    t0 = time.perf_counter()
+    train_elapsed = 0.0
     total_tokens = 0
+    t_seg = time.perf_counter()
 
-    model.train()
+    raw_model.train()
     for step in range(steps):
+        is_log_step = ((step + 1) % eval_every == 0) or (step == steps - 1)
         cur_lr = cosine_lr(step, steps, lr, warmup_steps=warmup)
         for g in optimizer.param_groups:
             g["lr"] = cur_lr
 
         optimizer.zero_grad(set_to_none=True)
-        accum_ce = 0.0
+        accum_ce = torch.zeros((), device=device, dtype=torch.float32)
         last_out = None
 
         for _ in range(grad_accum):
@@ -102,29 +125,38 @@ def train_language_model(
             total_tokens += x.numel()
             if amp_dtype is not None:
                 with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-                    out = model(x, targets=y, return_diagnostics=(step % eval_every == 0))
+                    out = run_model(x, targets=y, return_diagnostics=False, need_logits=False)
                     loss = out.loss / grad_accum
             else:
-                out = model(x, targets=y, return_diagnostics=(step % eval_every == 0))
+                out = run_model(x, targets=y, return_diagnostics=False, need_logits=False)
                 loss = out.loss / grad_accum
 
             loss.backward()
-            accum_ce += float(out.ce_loss.item()) / grad_accum
+            accum_ce.add_(out.ce_loss.detach().float() / grad_accum)
             last_out = out
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         optimizer.step()
-        post_stats = model.post_optimizer_step() if hasattr(model, "post_optimizer_step") else {}
+        post_stats = (
+            raw_model.post_optimizer_step(return_metrics=is_log_step)
+            if hasattr(raw_model, "post_optimizer_step")
+            else {}
+        )
 
-        if (step + 1) % eval_every == 0 or step == steps - 1:
-            val_metrics = evaluate_lm(model, val_batcher, batch_size=batch_size, n_batches=eval_batches, device=device)
-            elapsed = time.perf_counter() - t0
+        if is_log_step:
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            train_elapsed += time.perf_counter() - t_seg
+
+            val_metrics = evaluate_lm(
+                raw_model, val_batcher, batch_size=batch_size, n_batches=eval_batches, device=device
+            )
             rec = {
                 "step": step + 1,
-                "train_ce": round(accum_ce, 4),
+                "train_ce": round(float(accum_ce.item()), 4),
                 "val_ce": round(val_metrics["val_ce"], 4),
                 "val_ppl": round(val_metrics["val_ppl"], 3),
-                "tok_per_sec": round(total_tokens / max(elapsed, 1e-6), 1),
+                "tok_per_sec": round(total_tokens / max(train_elapsed, 1e-6), 1),
                 **{k: round(v, 4) for k, v in post_stats.items()},
                 **{
                     k: round(v, 4)
@@ -144,9 +176,9 @@ def train_language_model(
                 + (f" eff_rank={rec.get('effective_rank_ratio', 0):.3f}" if "effective_rank_ratio" in rec else "")
                 + (f" cv={rec.get('moe_load_cv', 0):.3f}" if "moe_load_cv" in rec else "")
             )
-            model.train()
+            raw_model.train()
+            t_seg = time.perf_counter()
 
-    elapsed = time.perf_counter() - t0
     peak_mem_mb = (
         torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0) if device.type == "cuda" else 0.0
     )
@@ -155,8 +187,8 @@ def train_language_model(
         "label": label,
         "steps": steps,
         "total_tokens": total_tokens,
-        "elapsed_sec": round(elapsed, 2),
-        "avg_tok_per_sec": round(total_tokens / max(elapsed, 1e-6), 1),
+        "elapsed_sec": round(train_elapsed, 2),
+        "avg_tok_per_sec": round(total_tokens / max(train_elapsed, 1e-6), 1),
         "peak_vram_mb": round(peak_mem_mb, 1),
         "final": final_val,
         "history": history,
@@ -186,9 +218,10 @@ def evaluate_lm(
         x, y = val_batcher.next_batch(batch_size, device)
         if amp_dtype is not None:
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-                out = model(x, targets=y, return_diagnostics=True)
+                # Collect concepts WITHOUT running 16 wasted eigvalsh decompositions!
+                out = model(x, targets=y, return_diagnostics=False, return_concepts_only=True, need_logits=False)
         else:
-            out = model(x, targets=y, return_diagnostics=True)
+            out = model(x, targets=y, return_diagnostics=False, return_concepts_only=True, need_logits=False)
 
         total_ce += float(out.ce_loss.item())
         if out.concepts_for_diag is not None and len(pooled_concepts) < 16:

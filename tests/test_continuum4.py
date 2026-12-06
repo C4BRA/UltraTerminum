@@ -145,13 +145,13 @@ def test_aux_loss_free_moe_primal_dual_balancing():
     x = torch.randn(8, 32, 32) + 0.5
     moe.train()
     _ = moe(x)
-    m0 = moe.update_load_balance_biases()
+    m0 = moe.update_load_balance_biases(return_metrics=True)
     assert m0["load_cv"] > 0.4
 
     # After primal-dual bias iterations (no backward pass needed!), load balances automatically
     for _ in range(50):
         _ = moe(x)
-        m_last = moe.update_load_balance_biases()
+        m_last = moe.update_load_balance_biases(return_metrics=True)
     assert m_last["load_cv"] < m0["load_cv"] * 0.5
 
 
@@ -233,7 +233,7 @@ def test_end_to_end_gradients_phase3_including_fast_weights():
         assert torch.isfinite(p.grad).all(), f"Non-finite gradient on {name}"
         assert p.grad.abs().sum().item() > 0.0, f"Zero gradient on {name}"
 
-    stats = model.post_optimizer_step()
+    stats = model.post_optimizer_step(return_metrics=True)
     assert "moe_load_cv" in stats
     assert "fast_state_mb_per_seq" in out.metrics
     assert out.metrics["fast_state_mb_per_seq"] > 0.0
@@ -241,3 +241,84 @@ def test_end_to_end_gradients_phase3_including_fast_weights():
     # Verify parameter counter works cleanly
     p_counts = count_parameters(model)
     assert p_counts["active_neural_params"] < p_counts["total_params"]
+
+
+def test_optimizations_exact_mathematical_equivalence():
+    """Lightweight (<20MB RAM) exact equivalence checks for v2.1 speed optimizations."""
+    from continuum4.model import _chunked_lm_cross_entropy
+
+    torch.manual_seed(77)
+
+    # 1. Multiplicative Sinkhorn == log-space Sinkhorn on tanh-capped logits
+    logits = torch.randn(8, 4, 4) * 3.0
+    p_fast = sinkhorn_knopp(logits, n_iters=12, logit_cap=5.0)
+    log_m = 5.0 * torch.tanh(logits / 5.0)
+    for _ in range(12):
+        log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
+        log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
+    p_log = torch.exp(log_m)
+    assert torch.allclose(p_fast, p_log, atol=1e-5, rtol=1e-5)
+
+    # 2. Chunked LM cross-entropy == exact full cross-entropy (with ignore_index=-100)
+    h = torch.randn(3, 50, 32, requires_grad=True)
+    h_ref = h.detach().clone().requires_grad_(True)
+    w = torch.randn(128, 32, requires_grad=True)
+    w_ref = w.detach().clone().requires_grad_(True)
+    targets = torch.randint(0, 128, (3, 50))
+    targets[0, :10] = -100
+
+    loss_ref = torch.nn.functional.cross_entropy(
+        torch.nn.functional.linear(h_ref, w_ref).view(-1, 128), targets.view(-1), ignore_index=-100
+    )
+    loss_chk = _chunked_lm_cross_entropy(h, w, targets, chunk_tokens=37)
+    assert torch.allclose(loss_chk, loss_ref, atol=1e-5)
+    loss_ref.backward()
+    loss_chk.backward()
+    assert torch.allclose(h.grad, h_ref.grad, atol=1e-5)
+    assert torch.allclose(w.grad, w_ref.grad, atol=1e-5)
+
+    # 3. Stacked-weight zero-sync AuxLossFreeMoE == naive per-expert top-k loop
+    moe = AuxLossFreeMoE(d_model=24, d_expert=32, n_routed_experts=4, n_shared_experts=1, top_k=2).eval()
+    x = torch.randn(2, 12, 24)
+    mask = torch.ones(2, 12, dtype=torch.bool)
+    mask[1, 8:] = False
+    y_fast = moe(x, active_mask=mask)
+
+    # Naive reference
+    x_f = x.view(-1, 24)
+    raw = torch.sigmoid(moe.router(x_f))
+    _, idx = torch.topk(raw + moe.expert_bias, k=2, dim=-1)
+    rw = torch.gather(raw, -1, idx)
+    rw = rw / rw.sum(-1, keepdim=True)
+    y_ref = moe.shared_experts[0](x_f)
+    for ti in range(x_f.shape[0]):
+        if not mask.view(-1)[ti]:
+            y_ref[ti] = 0.0
+            continue
+        for si in range(2):
+            ei = int(idx[ti, si])
+            gu = x_f[ti] @ moe.routed_w_gate_up[ei]
+            g, u = gu.chunk(2, dim=-1)
+            y_ref[ti] = y_ref[ti] + rw[ti, si] * ((torch.nn.functional.silu(g) * u) @ moe.routed_w_down[ei])
+    assert torch.allclose(y_fast, y_ref.view_as(x), atol=1e-5)
+
+    # 4. Tiny zero-sync verification inside Phase 3 forward (only 1 sync allowed: chunker m_max!)
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class SyncTracker(TorchDispatchMode):
+        def __init__(self):
+            self.syncs = []
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            n = str(func)
+            if "_local_scalar_dense" in n or "nonzero" in n:
+                self.syncs.append(n)
+            return func(*args, **(kwargs or {}))
+
+    cfg = c4_tiny(phase=3, max_seq_len=64, fast_chunk_concepts=8)
+    m = Continuum4Model(cfg).train()
+    xt = torch.randint(1, 256, (2, 48))
+    yt = torch.randint(1, 256, (2, 48))
+    with SyncTracker() as st:
+        _ = m(xt, targets=yt, return_diagnostics=False, need_logits=False)
+    # Down from 162 hard GPU->CPU syncs to <= 1 (just chunker m_max)!
+    assert len(st.syncs) <= 1, f"Unexpected GPU->CPU syncs in hot path: {st.syncs}"

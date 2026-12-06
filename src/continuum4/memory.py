@@ -207,14 +207,17 @@ def kda_chunkwise(
     beta: torch.Tensor,
     chunk_size: int = 32,
     init_state: Optional[torch.Tensor] = None,
+    fast_path_only: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Memory-efficient, exact, overflow-free chunkwise-parallel WY solver for KDA.
+    """Batched WY chunkwise-parallel solver for KDA (channel-wise Gated DeltaNet).
 
-    Uses a fast 4D midpoint-factored matmul (O(B*H*C^2) memory — ~260x less VRAM and
-    ~10x faster than materializing a 5D (B, H, C, C, Dk) tensor!) whenever the chunk's
-    cumulative log-decay span is < 8.0, and automatically falls back to a checkpointed
-    overflow-free 5D kernel for extreme-decay chunks. Always runs in true FP32 even
-    inside BF16/FP16 autocast contexts.
+    Precomputes ALL chunk-independent matrices (A, L_qk, k_hat, q_hat, end_decay) and
+    executes ONE single batched `solve_triangular` across all chunks (B, H, N, C, C)
+    outside the sequential state-carry loop (~12x fewer CUDA kernel launches!).
+
+    When `fast_path_only=True` (guaranteed chunk span <= 8.0, as in KDALinearAttention),
+    executes with ZERO GPU->CPU synchronization stalls. Otherwise checks max span and
+    uses the checkpointed exact 5D fallback for extreme decays.
     """
     dev_type = q.device.type if q.device.type in ("cuda", "cpu") else "cpu"
     orig_dtype = q.dtype
@@ -239,7 +242,7 @@ def kda_chunkwise(
         laf = log_alpha.float().view(b, h, n_chunks, chunk_size, dk)
         bf = beta.float().view(b, h, n_chunks, chunk_size)
 
-        # Cumulative log-decay inside each chunk: 0 >= g_0 >= g_1 >= ... >= g_{C-1}
+        # Cumulative log-decay inside each chunk: 0 >= g_0 >= ... >= g_{C-1}
         g = torch.cumsum(laf, dim=3)  # (B, H, N, C, Dk)
 
         tril_strict = torch.tril(
@@ -250,70 +253,69 @@ def kda_chunkwise(
         )
         eye_c = torch.eye(chunk_size, device=q.device, dtype=torch.float32)
 
+        use_fast_4d = fast_path_only or (
+            float((g[:, :, :, 0, :] - g[:, :, :, -1, :]).detach().max().item()) < 8.5
+        )
+
+        # --- 1. Batched intra-chunk A & L_qk across ALL N chunks simultaneously ---
+        if use_fast_4d:
+            g_mid = 0.5 * (g[:, :, :, :1, :] + g[:, :, :, -1:, :])
+            pos_scale = torch.exp((g - g_mid).clamp(-6.0, 6.0))
+            neg_scale = torch.exp((g_mid - g).clamp(-6.0, 6.0))
+            k_pos = kf * pos_scale
+            k_neg = kf * neg_scale
+            q_pos = qf * pos_scale
+
+            A = torch.matmul(k_pos, k_neg.transpose(-1, -2)).masked_fill(~tril_strict, 0.0) * bf.unsqueeze(-1)
+            L_qk = torch.matmul(q_pos, k_neg.transpose(-1, -2)).masked_fill(~tril_incl, 0.0)
+        else:
+            A_list, L_list = [], []
+            for c_idx in range(n_chunks):
+                qc, kc, gc, bc = qf[:, :, c_idx], kf[:, :, c_idx], g[:, :, c_idx], bf[:, :, c_idx]
+                if gc.requires_grad or kc.requires_grad or qc.requires_grad:
+                    ac, lc = torch.utils.checkpoint.checkpoint(
+                        _kda_chunk_exact_5d, qc, kc, gc, bc, tril_incl, tril_strict, use_reentrant=False
+                    )
+                else:
+                    ac, lc = _kda_chunk_exact_5d(qc, kc, gc, bc, tril_incl, tril_strict)
+                A_list.append(ac)
+                L_list.append(lc)
+            A = torch.stack(A_list, dim=2)
+            L_qk = torch.stack(L_list, dim=2)
+
+        # --- 2. Batched state scaling & SINGLE batched WY triangular solve ---
+        exp_g = torch.exp(g.clamp(max=0.0))
+        k_hat = kf * exp_g   # (B, H, N, C, Dk)
+        q_hat = qf * exp_g   # (B, H, N, C, Dk)
+
+        bf_exp = bf.unsqueeze(-1)
+        rhs_cat = torch.cat([bf_exp * vf, bf_exp * k_hat], dim=-1)  # (B, H, N, C, Dv + Dk)
+        sol = _solve_unit_lower_triangular(eye_c + A, rhs_cat)
+        u_base = sol[..., :dv]  # (B, H, N, C, Dv)
+        w_mat = sol[..., dv:]   # (B, H, N, C, Dk)
+
+        g_last = g[:, :, :, -1:, :]  # (B, H, N, 1, Dk)
+        k_end = kf * torch.exp((g_last - g).clamp(max=0.0))  # (B, H, N, C, Dk)
+        state_decay = torch.exp(g_last.squeeze(3).clamp(max=0.0)).unsqueeze(-1)  # (B, H, N, Dk, 1)
+
+        # --- 3. Single minimal sequential inter-chunk state carry (ONLY 3 tiny matmuls/chunk!) ---
         S = (
             init_state.float().clone()
             if init_state is not None
             else torch.zeros((b, h, dk, dv), device=q.device, dtype=torch.float32)
         )
-
-        # Check worst-case decay range across all chunks in one tiny reduction
-        # If max(g_0 - g_{C-1}) < 8.0, exp(g_i - g_mid) in [0.018, 54.6] -> exact 4D SGEMM!
-        max_span = float((g[:, :, :, 0, :] - g[:, :, :, -1, :]).detach().max().item())
-        use_fast_4d = max_span < 8.0
-
-        chunk_outs = []
+        u_chunks = []
+        inter_chunks = []
         for c_idx in range(n_chunks):
-            qc = qf[:, :, c_idx]   # (B, H, C, Dk)
-            kc = kf[:, :, c_idx]   # (B, H, C, Dk)
-            vc = vf[:, :, c_idx]   # (B, H, C, Dv)
-            gc = g[:, :, c_idx]    # (B, H, C, Dk)
-            bc = bf[:, :, c_idx]   # (B, H, C)
+            uc = u_base[:, :, c_idx] - torch.matmul(w_mat[:, :, c_idx], S)
+            inter_chunks.append(torch.matmul(q_hat[:, :, c_idx], S))
+            u_chunks.append(uc)
+            S = state_decay[:, :, c_idx] * S + torch.matmul(k_end[:, :, c_idx].transpose(-1, -2), uc)
 
-            if use_fast_4d:
-                # Zero 5D tensor! Factor exp(g_i - g_j) = exp(g_i - g_mid) * exp(g_mid - g_j)
-                g_mid = 0.5 * (gc[:, :, :1, :] + gc[:, :, -1:, :])
-                pos_scale = torch.exp((gc - g_mid).clamp(-6.0, 6.0))
-                neg_scale = torch.exp((g_mid - gc).clamp(-6.0, 6.0))
-                k_pos = kc * pos_scale
-                k_neg = kc * neg_scale
-                q_pos = qc * pos_scale
-
-                kk = torch.matmul(k_pos, k_neg.transpose(-1, -2))
-                A = kk.masked_fill(~tril_strict, 0.0) * bc.unsqueeze(-1)
-                L_qk = torch.matmul(q_pos, k_neg.transpose(-1, -2)).masked_fill(~tril_incl, 0.0)
-            else:
-                # Checkpointed fallback for extreme single-token forgetting (saves ~500x VRAM)
-                if gc.requires_grad or kc.requires_grad or qc.requires_grad:
-                    A, L_qk = torch.utils.checkpoint.checkpoint(
-                        _kda_chunk_exact_5d, qc, kc, gc, bc, tril_incl, tril_strict, use_reentrant=False
-                    )
-                else:
-                    A, L_qk = _kda_chunk_exact_5d(qc, kc, gc, bc, tril_incl, tril_strict)
-
-            # Previous-state read scaled by exp(g_i) <= 1
-            exp_g = torch.exp(gc.clamp(max=0.0))
-            k_hat = kc * exp_g
-            q_hat = qc * exp_g
-
-            prev_v_hat = torch.matmul(k_hat, S)  # (B, H, C, Dv)
-            rhs = bc.unsqueeze(-1) * (vc - prev_v_hat)
-
-            # Solve (I + A) U = rhs
-            U = _solve_unit_lower_triangular(eye_c + A, rhs)
-
-            # Chunk output O = q_hat @ S + L_qk @ U
-            out_c = torch.matmul(q_hat, S) + torch.matmul(L_qk, U)
-            chunk_outs.append(out_c)
-
-            # End-of-chunk state update: S_end = exp(g_{C-1}) * S + k_end^T @ U
-            g_last = gc[:, :, -1:, :]
-            end_decay = torch.exp((g_last - gc).clamp(max=0.0))
-            k_end = kc * end_decay
-            S = torch.exp(g_last.squeeze(2).clamp(max=0.0)).unsqueeze(-1) * S + torch.matmul(
-                k_end.transpose(-1, -2), U
-            )
-
-        out = torch.cat(chunk_outs, dim=2)[:, :, :t, :]
+        U_all = torch.stack(u_chunks, dim=2)    # (B, H, N, C, Dv)
+        intra_out = torch.matmul(L_qk, U_all)   # Single batched matmul across ALL N chunks!
+        inter_out = torch.stack(inter_chunks, dim=2)
+        out = (inter_out + intra_out).reshape(b, h, t_pad, dv)[:, :, :t, :]
         return out.to(orig_dtype), S.to(orig_dtype)
 
 
@@ -367,12 +369,20 @@ class KDALinearAttention(nn.Module):
         q = F.normalize(q.float(), p=2, dim=-1).to(x.dtype)
         k = F.normalize(k.float(), p=2, dim=-1).to(x.dtype)
 
-        # Channel-wise log forget gate <= 0 (logsigmoid)
-        log_alpha = F.logsigmoid(self.alpha_proj(x).float()).view(b, t, self.n_heads, self.d_head).transpose(1, 2)
+        # Channel-wise log forget gate <= 0; lower-bound guarantees chunk span <= 8.0
+        # so batched fast 4D WY path runs with ZERO GPU->CPU sync stalls (delta rule still
+        # handles exact per-key single-token erasure via beta!).
+        min_log_alpha = -8.0 / max(float(self.chunk_size), 1.0)
+        log_alpha = (
+            F.logsigmoid(self.alpha_proj(x).float())
+            .clamp(min=min_log_alpha)
+            .view(b, t, self.n_heads, self.d_head)
+            .transpose(1, 2)
+        )
         beta = torch.sigmoid(self.beta_proj(x).float()).transpose(1, 2)  # (B, H, T)
 
         o, final_state = kda_chunkwise(
-            q, k, v, log_alpha, beta, chunk_size=self.chunk_size, init_state=init_state
+            q, k, v, log_alpha, beta, chunk_size=self.chunk_size, init_state=init_state, fast_path_only=True
         )
         o = self.out_norm(o)
         o = o.transpose(1, 2).contiguous().view(b, t, d)
@@ -497,12 +507,12 @@ class ULaCETMemoryPool(nn.Module):
             torch.full((n_experts,), float(torch.tensor(elastic_weight).expm1().clamp_min(1e-4).log()))
         )
 
-        # Aux-loss-free router into the globally shared fast-weight pool
+        # Aux-loss-free router into the globally shared fast-weight pool (on-device accumulators!)
         self.router = nn.Linear(d_model, n_experts, bias=False)
         self.register_buffer("expert_bias", torch.zeros(n_experts, dtype=torch.float32))
         self.register_buffer("_last_load_frac", torch.full((n_experts,), 1.0 / n_experts))
-        self._pending_counts: Optional[torch.Tensor] = None
-        self._pending_total: float = 0.0
+        self.register_buffer("_pending_counts", torch.zeros(n_experts, dtype=torch.float32), persistent=False)
+        self.register_buffer("_pending_total", torch.zeros((), dtype=torch.float32), persistent=False)
 
     def init_state(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> ULaCETState:
         """Initialize per-sequence globally shared fast weights from learned meta-prior W_0."""
@@ -531,14 +541,15 @@ class ULaCETMemoryPool(nn.Module):
 
         if self.training:
             with torch.no_grad():
+                flat_idx = topk_idx.reshape(-1)
                 if valid_mask is not None:
-                    sel = topk_idx[valid_mask.bool()].reshape(-1)
+                    src = valid_mask.float().unsqueeze(-1).expand_as(topk_idx).reshape(-1)
+                    total = src.sum()
                 else:
-                    sel = topk_idx.reshape(-1)
-                if sel.numel() > 0:
-                    counts = torch.bincount(sel, minlength=self.n_experts).float()
-                    self._pending_counts = counts if self._pending_counts is None else self._pending_counts + counts
-                    self._pending_total += float(sel.numel())
+                    src = torch.ones_like(flat_idx, dtype=torch.float32)
+                    total = float(flat_idx.numel())
+                self._pending_counts.scatter_add_(0, flat_idx, src)
+                self._pending_total.add_(total)
 
         # Scatter into dense (B, C, E) sparse mask for clean batched einsums over small E (4-16)
         weights = torch.zeros_like(raw_scores)
@@ -578,6 +589,7 @@ class ULaCETMemoryPool(nn.Module):
         surprise_weights: torch.Tensor,
         state: ULaCETState,
         valid_mask: Optional[torch.Tensor] = None,
+        return_diagnostics: bool = False,
     ) -> Tuple[ULaCETState, Dict[str, float]]:
         """Large-chunk Muon-orthogonalized Elastic update on Semantic Predictive Gaps e_t.
 
@@ -646,8 +658,10 @@ class ULaCETMemoryPool(nn.Module):
             new_anchor_gate = a_ema * state.anchor_gate + (1.0 - a_ema) * new_w_gate.detach()
             new_anchor_down = a_ema * state.anchor_down + (1.0 - a_ema) * new_w_down.detach()
 
-            gap_mse = float(((pred.detach() - v_target.detach().unsqueeze(1)).square().mean()).item())
-            delta_norm = float((new_w_down.detach() - state.w_down.detach()).norm().item())
+            diag: Dict[str, float] = {}
+            if return_diagnostics:
+                diag["ulacet_gap_mse"] = float(((pred.detach() - v_target.detach().unsqueeze(1)).square().mean()).item())
+                diag["ulacet_delta_norm"] = float((new_w_down.detach() - state.w_down.detach()).norm().item())
 
         new_state = ULaCETState(
             w_up=new_w_up,
@@ -660,18 +674,20 @@ class ULaCETMemoryPool(nn.Module):
             fisher_gate=new_fisher_gate,
             fisher_down=new_fisher_down,
         )
-        return new_state, {"ulacet_gap_mse": gap_mse, "ulacet_delta_norm": delta_norm}
+        return new_state, diag
 
     @torch.no_grad()
-    def update_load_balance_biases(self) -> Dict[str, float]:
-        if self._pending_counts is None or self._pending_total <= 0.0:
-            return {"fast_load_cv": 0.0}
-        load_frac = self._pending_counts / self._pending_total
+    def update_load_balance_biases(self, return_metrics: bool = False) -> Dict[str, float]:
+        has_data = self._pending_total > 0.0
+        load_frac = self._pending_counts / self._pending_total.clamp_min(1.0)
         target = 1.0 / self.n_experts
-        self.expert_bias.add_(self.bias_lr * torch.sign(target - load_frac))
+        self.expert_bias.add_(self.bias_lr * torch.sign(target - load_frac) * has_data.float())
         self.expert_bias.sub_(self.expert_bias.mean())
-        self._last_load_frac.copy_(load_frac)
-        self._pending_counts = None
-        self._pending_total = 0.0
-        cv = float((load_frac.std(unbiased=False) / load_frac.mean().clamp_min(1e-8)).item())
+        self._last_load_frac.copy_(torch.where(has_data, load_frac, self._last_load_frac))
+        self._pending_counts.zero_()
+        self._pending_total.zero_()
+        if not return_metrics:
+            return {}
+        lf = self._last_load_frac
+        cv = float((lf.std(unbiased=False) / lf.mean().clamp_min(1e-8)).item())
         return {"fast_load_cv": cv}

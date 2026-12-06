@@ -31,6 +31,7 @@ import torch
 
 from common import (
     cosine_lr,
+    enable_fast_cuda_math,
     evaluate_lm,
     get_autocast_dtype,
     get_best_device,
@@ -55,6 +56,7 @@ def train_c4_progressive_awakening(
     device: torch.device,
 ) -> Dict[str, object]:
     """Run the 3-phase Progressive Awakening curriculum (40% P1 -> 30% P2 -> 30% P3)."""
+    enable_fast_cuda_math(device)
     amp_dtype = get_autocast_dtype(device)
     model = model.to(device)
     opt = make_optimizer(model, lr=lr)
@@ -67,12 +69,14 @@ def train_c4_progressive_awakening(
     warmup = max(20, total_steps // 12)
     eval_every = max(total_steps // 6, 1)
 
-    t0 = time.perf_counter()
+    train_elapsed = 0.0
+    t_seg = time.perf_counter()
     total_tokens = 0
     history = []
 
     model.train()
     for step in range(total_steps):
+        is_log_step = ((step + 1) % eval_every == 0) or (step == total_steps - 1)
         # Progressive Awakening Phase transitions (zero architecture surgery — smooth weight reuse!)
         if step < p1_end:
             new_phase = 1
@@ -90,34 +94,36 @@ def train_c4_progressive_awakening(
             g["lr"] = cur_lr
 
         opt.zero_grad(set_to_none=True)
-        accum_ce = 0.0
+        accum_ce = torch.zeros((), device=device, dtype=torch.float32)
         for _ in range(grad_accum):
             x, y = train_batcher.next_batch(batch_size, device)
             total_tokens += x.numel()
             if amp_dtype is not None:
                 with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-                    out = model(x, targets=y)
+                    out = model(x, targets=y, return_diagnostics=False, need_logits=False)
                     loss = out.loss / grad_accum
             else:
-                out = model(x, targets=y)
+                out = model(x, targets=y, return_diagnostics=False, need_logits=False)
                 loss = out.loss / grad_accum
             loss.backward()
-            accum_ce += float(out.ce_loss.item()) / grad_accum
+            accum_ce.add_(out.ce_loss.detach().float() / grad_accum)
 
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
-        post_stats = model.post_optimizer_step()
+        post_stats = model.post_optimizer_step(return_metrics=is_log_step)
 
-        if (step + 1) % eval_every == 0 or step == total_steps - 1:
+        if is_log_step:
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            train_elapsed += time.perf_counter() - t_seg
             val_m = evaluate_lm(model, val_batcher, batch_size=batch_size, n_batches=16, device=device)
-            elapsed = time.perf_counter() - t0
             rec = {
                 "step": step + 1,
                 "phase": model.cfg.phase,
-                "train_ce": round(accum_ce, 4),
+                "train_ce": round(float(accum_ce.item()), 4),
                 "val_ce": round(val_m["val_ce"], 4),
                 "val_ppl": round(val_m["val_ppl"], 3),
-                "tok_per_sec": round(total_tokens / max(elapsed, 1e-6), 1),
+                "tok_per_sec": round(total_tokens / max(train_elapsed, 1e-6), 1),
                 **{k: round(v, 4) for k, v in post_stats.items()},
                 **{k: round(v, 4) for k, v in val_m.items() if k not in ("val_ce", "val_ppl")},
             }
@@ -128,8 +134,9 @@ def train_c4_progressive_awakening(
                 f"moe_cv={rec.get('moe_load_cv', 0):.3f} | state={rec.get('fast_state_mb_per_seq', 0):.2f}MB"
             )
             model.train()
+            t_seg = time.perf_counter()
 
-    elapsed = time.perf_counter() - t0
+    elapsed = train_elapsed
     peak_mem_mb = (
         torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0) if device.type == "cuda" else 0.0
     )
@@ -157,6 +164,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--skip-arms", type=str, default="", help="Comma-separated arm names to skip")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile(dynamic=True) on CUDA")
     parser.add_argument("--out", type=str, default="runs/exp4_showdown_summary.json")
     args = parser.parse_args()
 
@@ -187,7 +195,7 @@ def main() -> None:
         res = train_language_model(
             m, train_b, val_b, steps=args.steps, batch_size=args.batch_size,
             grad_accum=args.grad_accum, lr=args.lr, eval_every=max(args.steps // 6, 1),
-            device=device, label=name,
+            device=device, label=name, compile_model=args.compile,
         )
         res["params"] = params
         results[name] = res

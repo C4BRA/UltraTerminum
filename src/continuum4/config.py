@@ -57,7 +57,7 @@ class C4Config:
     n_kv_heads: int = 4
     n_lanes: int = 4  # [0: tactical_fast, 1: world_state, 2: memory_port, 3: slow_goal]
     slow_lane_stride: int = 2  # Lane 3 updates every M inner loops
-    sinkhorn_iters: int = 20
+    sinkhorn_iters: int = 12
     max_loops: int = 4
     loop_target_fracs: Tuple[float, ...] = (1.0, 0.50, 0.25, 0.125)
     depth_priority_delta_weight: float = 0.25  # gamma in s_t + gamma * ||Delta H||
