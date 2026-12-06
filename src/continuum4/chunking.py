@@ -13,6 +13,7 @@ GPU-Optimized Packing:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 import torch.nn as nn
@@ -44,18 +45,25 @@ class DynamicConceptChunker(nn.Module):
         d_model: int,
         target_ratio: float = 4.0,
         enabled: bool = True,
+        mode: Literal["hnet", "fixed_stride", "none"] = "hnet",
     ) -> None:
         super().__init__()
         self.d_tok = d_tok
         self.d_model = d_model
         self.target_ratio = max(float(target_ratio), 1.0)
-        self.enabled = enabled
+        self.mode: Literal["hnet", "fixed_stride", "none"] = "none" if (not enabled or self.target_ratio <= 1.0) else mode
+        self.enabled = self.mode != "none"
 
-        self.q_router = nn.Linear(d_tok, d_tok, bias=False)
-        self.k_router = nn.Linear(d_tok, d_tok, bias=False)
-        nn.init.eye_(self.q_router.weight)
-        nn.init.eye_(self.k_router.weight)
-        self.boundary_bias = nn.Parameter(torch.zeros(1))
+        if self.mode == "hnet":
+            self.q_router = nn.Linear(d_tok, d_tok, bias=False)
+            self.k_router = nn.Linear(d_tok, d_tok, bias=False)
+            nn.init.eye_(self.q_router.weight)
+            nn.init.eye_(self.k_router.weight)
+            self.boundary_bias = nn.Parameter(torch.zeros(1))
+        else:
+            self.q_router = None
+            self.k_router = None
+            self.boundary_bias = None
 
         # Pre-norm BEFORE linear projection so concepts stay free for SIGReg N(0, I_D)
         self.pre_core_norm = RMSNorm(d_tok)
@@ -68,7 +76,7 @@ class DynamicConceptChunker(nn.Module):
         b, t, _ = h_tok.shape
         device = h_tok.device
 
-        if not self.enabled or self.target_ratio <= 1.0:
+        if self.mode == "none":
             concepts = self.enc_to_core(self.pre_core_norm(h_tok))
             mask = torch.ones((b, t), device=device, dtype=torch.bool)
             probs = torch.ones((b, t), device=device, dtype=h_tok.dtype)
@@ -82,6 +90,29 @@ class DynamicConceptChunker(nn.Module):
                 boundaries=mask,
                 ratio_loss=h_tok.new_zeros(()),
                 compression_ratio=torch.ones((), device=device, dtype=torch.float32),
+            )
+
+        if self.mode == "fixed_stride":
+            # Strictly causal deterministic stride pooling: ZERO router, ZERO padding, ZERO host sync!
+            stride = max(int(round(self.target_ratio)), 1)
+            pos = torch.arange(0, t, stride, device=device, dtype=torch.long)
+            m = pos.numel()
+            h_core_sel = self.enc_to_core(self.pre_core_norm(h_tok[:, pos, :]))  # (B, M, D_model)
+            mask = torch.ones((b, m), device=device, dtype=torch.bool)
+            c_probs = torch.ones((b, m), device=device, dtype=h_tok.dtype)
+            t_probs = torch.ones((b, t), device=device, dtype=h_tok.dtype)
+            boundaries = torch.zeros((b, t), device=device, dtype=torch.bool)
+            boundaries[:, pos] = True
+            cid = (torch.arange(t, device=device, dtype=torch.long) // stride).unsqueeze(0).expand(b, t)
+            return ChunkPacket(
+                concepts=h_core_sel,
+                concept_mask=mask,
+                concept_probs=c_probs,
+                concept_id_per_tok=cid,
+                token_probs=t_probs,
+                boundaries=boundaries,
+                ratio_loss=h_tok.new_zeros(()),
+                compression_ratio=torch.tensor(float(t) / float(max(m, 1)), device=device, dtype=torch.float32),
             )
 
         q = F.normalize(self.q_router(h_tok).float(), p=2, dim=-1)
@@ -147,8 +178,14 @@ class DynamicConceptChunker(nn.Module):
         h_tok_residual: torch.Tensor,
     ) -> torch.Tensor:
         """Strictly causal H-Net EMA concept smoothing + straight-through broadcast to tokens."""
-        if not self.enabled or self.target_ratio <= 1.0:
+        if self.mode == "none":
             return self.res_proj(h_tok_residual) + self.core_to_dec(refined_concepts)
+
+        if self.mode == "fixed_stride":
+            d = refined_concepts.shape[-1]
+            idx = packet.concept_id_per_tok.unsqueeze(-1).expand(-1, -1, d)
+            tok_from_core = torch.gather(refined_concepts, dim=1, index=idx)
+            return self.res_proj(h_tok_residual) + self.core_to_dec(tok_from_core)
 
         _, m_max, d = refined_concepts.shape
         dev_type = refined_concepts.device.type if refined_concepts.device.type in ("cuda", "cpu") else "cpu"

@@ -252,6 +252,28 @@ def evaluate_lm(
     return res
 
 
+def reset_batcher_rng(batcher: Any, seed: int) -> None:
+    """Reset a batcher's numpy RNG so every arm sees identical paired batches."""
+    import numpy as np
+
+    if hasattr(batcher, "rng"):
+        batcher.rng = np.random.default_rng(seed)
+
+
+def compute_mean_std(values: list[float]) -> Dict[str, float]:
+    """Return sample mean & std (ddof=1 for n>1, 0.0 for n<=1) rounded cleanly."""
+    n = len(values)
+    if n == 0:
+        return {"mean": 0.0, "std": 0.0, "n": 0}
+    mean = sum(values) / n
+    if n > 1:
+        var = sum((v - mean) ** 2 for v in values) / (n - 1)
+        std = math.sqrt(var)
+    else:
+        std = 0.0
+    return {"mean": round(mean, 3), "std": round(std, 3), "n": n}
+
+
 def save_result_summary(summary: Dict[str, Any], out_path: str) -> None:
     """Save JSON result summary locally and mirror to Google Drive if mounted in Colab."""
     p = Path(out_path)

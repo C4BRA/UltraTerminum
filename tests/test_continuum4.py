@@ -322,3 +322,119 @@ def test_optimizations_exact_mathematical_equivalence():
         _ = m(xt, targets=yt, return_diagnostics=False, need_logits=False)
     # Down from 162 hard GPU->CPU syncs to <= 1 (just chunker m_max)!
     assert len(st.syncs) <= 1, f"Unexpected GPU->CPU syncs in hot path: {st.syncs}"
+
+
+def test_fixed_stride_chunking_causality_zero_sync_and_no_dead_params():
+    """Verify fixed_stride chunking is strictly causal, has 0 host syncs, and drops router params."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class SyncTracker(TorchDispatchMode):
+        def __init__(self):
+            self.syncs = []
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            n = str(func)
+            if "_local_scalar_dense" in n or "nonzero" in n:
+                self.syncs.append(n)
+            return func(*args, **(kwargs or {}))
+
+    torch.manual_seed(101)
+    cfg = c4_tiny(phase=3, max_seq_len=64, fast_chunk_concepts=4, chunking_mode="fixed_stride")
+    model = Continuum4Model(cfg).eval()
+    assert model.chunker.q_router is None and model.chunker.k_router is None
+
+    x1 = torch.randint(1, cfg.vocab_size, (2, 48))
+    x2 = x1.clone()
+    t_cut = 23
+    x2[:, t_cut + 1 :] = torch.randint(1, cfg.vocab_size, (2, 48 - (t_cut + 1)))
+    with torch.no_grad():
+        o1 = model(x1).logits
+        o2 = model(x2).logits
+    assert (o1[:, : t_cut + 1] - o2[:, : t_cut + 1]).abs().max().item() < 1e-4
+
+    model.train()
+    y = torch.randint(1, cfg.vocab_size, (2, 48))
+    with SyncTracker() as st:
+        out = model(x1, targets=y, return_diagnostics=False, need_logits=False)
+    assert len(st.syncs) == 0, f"Expected ZERO host syncs in fixed_stride mode, got: {st.syncs}"
+    out.loss.backward()
+    assert torch.isfinite(model.chunker.enc_to_core.weight.grad).all()
+
+
+def test_sigreg_on_world_lane_forward_backward():
+    """Verify mHC Lane-1 split SIGReg + aligned improvement_loss run cleanly with finite grads."""
+    torch.manual_seed(102)
+    cfg = c4_tiny(
+        phase=2, max_seq_len=64, sigreg_on_world_lane=True,
+        use_sigreg=True, use_world_model=True, sigreg_loss_weight=0.05,
+    )
+    model = Continuum4Model(cfg).train()
+    x = torch.randint(1, cfg.vocab_size, (2, 48))
+    y = torch.randint(1, cfg.vocab_size, (2, 48))
+    out = model(x, targets=y, return_diagnostics=True)
+    assert torch.isfinite(out.loss)
+    assert out.metrics["effective_rank_ratio"] > 0.0
+    assert "loop_monotonic_gain" in out.metrics
+    out.loss.backward()
+    assert model.lane_init_proj.weight.grad is not None and torch.isfinite(model.lane_init_proj.weight.grad).all()
+    assert model.world_head.heads[0][0].weight.grad.abs().sum().item() > 0.0
+
+
+def test_fast_deep_write_causality_and_gradients():
+    """Verify uTTT cross-depth Lane-2 write preserves strict causality and trains end-to-end."""
+    torch.manual_seed(103)
+    cfg = c4_tiny(phase=3, max_seq_len=64, fast_chunk_concepts=4, fast_deep_write=True)
+    model = Continuum4Model(cfg).eval()
+    x1 = torch.randint(1, cfg.vocab_size, (2, 48))
+    x2 = x1.clone()
+    t_cut = 23
+    x2[:, t_cut + 1 :] = torch.randint(1, cfg.vocab_size, (2, 48 - (t_cut + 1)))
+    with torch.no_grad():
+        o1 = model(x1).logits
+        o2 = model(x2).logits
+    assert (o1[:, : t_cut + 1] - o2[:, : t_cut + 1]).abs().max().item() < 1e-4
+
+    model.train()
+    y = torch.randint(1, cfg.vocab_size, (2, 48))
+    out = model(x1, targets=y, return_diagnostics=False, need_logits=False)
+    assert torch.isfinite(out.loss)
+    out.loss.backward()
+    assert model.fast_pool is not None
+    assert model.fast_pool.w_up_0.grad.abs().sum().item() > 0.0
+    assert model.fast_pool.w_down_0.grad.abs().sum().item() > 0.0
+    assert torch.isfinite(model.fast_pool.w_up_0.grad).all()
+
+
+def test_ruler_single_query_and_bag_of_values_ceiling():
+    """Verify single_query_only kills prior-answer leakage and aligns exactly with dense query #0."""
+    from continuum4.data import MultiChunkRulerGenerator
+
+    gen = MultiChunkRulerGenerator(vocab_size=256, seq_len=128, n_keys=32, n_values=32, needles_per_zone=2, seed=7)
+    assert abs(gen.bag_of_values_ceiling_pct() - 15.234375) < 1e-6
+
+    x_sq, y_sq, ap_sq, z_sq, sv_sq = gen.next_batch(
+        8, torch.device("cpu"), single_query_only=True, return_seen_vals=True
+    )
+    assert ap_sq.shape == (8, 1) and z_sq.shape == (8, 1) and sv_sq.shape == (8, 8)
+    assert ((y_sq != -100).sum(dim=1) == 1).all()
+    for b in range(8):
+        gold = int(y_sq[b, ap_sq[b, 0]].item())
+        assert gold in sv_sq[b].tolist()
+
+    _, y_d, ap_d, _, sv_d = gen.next_batch(
+        4, torch.device("cpu"), single_query_only=False, return_seen_vals=True
+    )
+    assert ap_d.shape == (4, 8) and sv_d.shape == (4, 8)
+    assert ((y_d != -100).sum(dim=1) == 8).all()
+    assert int(ap_d[0, 0].item()) == int(ap_sq[0, 0].item())
+
+
+def test_experiment_scripts_compile_cleanly():
+    """Syntax-check all experiment entrypoints (zero model allocation)."""
+    import py_compile
+    from pathlib import Path
+
+    exp_dir = Path(__file__).resolve().parents[1] / "experiments"
+    scripts = sorted(exp_dir.glob("*.py"))
+    assert len(scripts) >= 7
+    for s in scripts:
+        py_compile.compile(str(s), doraise=True)

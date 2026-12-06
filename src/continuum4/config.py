@@ -26,11 +26,14 @@ class C4Config:
     phase: int = 3
     use_engram: bool = True
     use_dynamic_chunking: bool = True
+    chunking_mode: Literal["hnet", "fixed_stride", "none"] = "hnet"
     use_sigreg: bool = True
+    sigreg_on_world_lane: bool = False  # True = apply SIGReg only to mHC Lane 1 (z_world)
     use_world_model: bool = True
     detach_ce_at_concept: bool = False  # Backup pivot arm for Test A if CE/SIGReg clash
     use_mhc: bool = True
     use_ulacet_memory: bool = True
+    fast_deep_write: bool = False  # True = write deep refined Lane 2 state (true uTTT cross-depth write!)
     chunk_core_always: bool = False  # If True, always chunk Tier 1 attention at fast_chunk_concepts (for fair Exp 3!)
     depth_routing_mode: Literal["predictive_gap", "learned_mor", "uniform", "random"] = "predictive_gap"
     trm_detached_loops: bool = True  # Detach cross-loop state for loops 1..K-1 (O(1) BPTT memory)
@@ -73,8 +76,8 @@ class C4Config:
     # Pillar 3: Collapse-Free Latent World Model (LeJEPA / SIGReg + Fast LeWorldModel)
     world_horizons: Tuple[int, ...] = (1, 2, 4)
     world_horizon_weights: Tuple[float, ...] = (1.0, 0.5, 0.25)
-    world_loss_weight: float = 0.25
-    sigreg_loss_weight: float = 0.50
+    world_loss_weight: float = 0.15
+    sigreg_loss_weight: float = 0.03  # Calibrated near published ~0.01-0.05 LM anisotropy/PPL sweet spot
     sigreg_num_slices: int = 256
     sigreg_num_knots: int = 32
     world_detach_target: bool = True  # Prevent encoder from collapsing future target c_{t+delta}

@@ -416,6 +416,7 @@ class Continuum4Model(nn.Module):
             d_model=cfg.d_model,
             target_ratio=cfg.target_compression_ratio,
             enabled=cfg.use_dynamic_chunking,
+            mode=cfg.chunking_mode,
         )
 
         # Optional residual adapter if detaching CE gradients at concept boundary (Test A pivot arm)
@@ -520,11 +521,14 @@ class Continuum4Model(nn.Module):
         fast_state: Optional[ULaCETState],
         n_loops: int,
         unbounded_threshold: Optional[float] = None,
-    ) -> Tuple[torch.Tensor, List[torch.Tensor], List[torch.Tensor]]:
-        """Run 4-Lane mHC Looped Cognitive Core over a concept chunk (B, M, D)."""
+    ) -> Tuple[torch.Tensor, List[torch.Tensor], List[torch.Tensor], torch.Tensor, torch.Tensor]:
+        """Run 4-Lane mHC Looped Cognitive Core over a concept chunk (B, M, D).
+
+        Returns:
+            (refined, final_world_preds, step1_preds_per_loop, z_world_final, z_mem_final)
+        """
         b, m, d = concepts.shape
         lanes = self.lane_init_proj(concepts).view(b, m, self.n_lanes, d)
-        # Anchor Lane 0 directly with input concept for clean identity residual path
         lanes = lanes.clone()
         lanes[:, :, 0, :] = lanes[:, :, 0, :] + concepts
 
@@ -534,6 +538,8 @@ class Continuum4Model(nn.Module):
         active_mask = concept_mask.bool()
         state_delta = torch.zeros_like(surprise)
         loop_world_preds: List[List[torch.Tensor]] = []
+        world_lane_idx = 1 if self.n_lanes >= 2 else 0
+        mem_lane_idx = 2 if self.n_lanes >= 3 else 0
 
         for k in range(n_loops):
             if k > 0:
@@ -548,8 +554,7 @@ class Continuum4Model(nn.Module):
                 )
 
                 # TRM-style selective detach: detach ONLY concepts entering loop k so every
-                # concept backpropagates cleanly through its OWN final active refinement loop
-                # (O(1) BPTT memory with zero severed gradients on early-exiting concepts!).
+                # concept backpropagates cleanly through its OWN final active refinement loop.
                 if self.cfg.trm_detached_loops and self.training:
                     lanes = torch.where(active_mask.unsqueeze(-1).unsqueeze(-1), lanes.detach(), lanes)
                     shared_kvs = [
@@ -570,18 +575,19 @@ class Continuum4Model(nn.Module):
                 if k == 0:
                     shared_kvs[layer_idx] = kv
 
-            state_delta = (lanes - prev_lanes).float().norm(dim=(-2, -1)) / ((self.n_lanes * d) ** 0.5)
+            # Strictly causal per-concept relative state delta (prevents Loop 0 threshold inversion!)
+            prev_norm = prev_lanes.detach().float().norm(dim=(-2, -1)).clamp_min(1e-4)
+            state_delta = (lanes - prev_lanes).detach().float().norm(dim=(-2, -1)) / prev_norm
 
-            # Extract world-model lane (Lane 1 if 4-lane mHC, else Lane 0)
-            world_lane_idx = 1 if self.n_lanes >= 2 else 0
             z_world = lanes[:, :, world_lane_idx, :]
             loop_world_preds.append(self.world_head(z_world))
 
         refined = self.core_out_norm(self.lane_readout(lanes.reshape(b, m, self.n_lanes * d)))
+        z_world_final = lanes[:, :, world_lane_idx, :]
+        z_mem_final = lanes[:, :, mem_lane_idx, :]
         final_preds = loop_world_preds[-1]
-        # Track 1-step predictions across loops for TRM Deep Improvement Supervision
         step1_preds_per_loop = [lp[0] for lp in loop_world_preds]
-        return refined, final_preds, step1_preds_per_loop
+        return refined, final_preds, step1_preds_per_loop, z_world_final, z_mem_final
 
     def forward(
         self,
@@ -639,6 +645,7 @@ class Continuum4Model(nn.Module):
                 fast_state = self.fast_pool.init_state(b, device=device, dtype=concepts.dtype)
             chunk_c = max(self.cfg.fast_chunk_concepts, 1)
             refined_chunks: List[torch.Tensor] = []
+            z_world_chunks: List[torch.Tensor] = []
             pred_chunks: List[List[torch.Tensor]] = [[] for _ in self.cfg.world_horizons]
             loop_step1_chunks: List[List[torch.Tensor]] = [[] for _ in range(n_loops)]
             ulacet_diag: Dict[str, float] = {}
@@ -651,7 +658,7 @@ class Continuum4Model(nn.Module):
                 e_sub = predictive_gap[:, start:end, :]
 
                 # 1. Read strictly from fast_state built ONLY from previous chunks (< start)
-                ref_sub, preds_sub, step1_sub = self._run_core_chunk(
+                ref_sub, preds_sub, step1_sub, zw_sub, zm_sub = self._run_core_chunk(
                     c_sub,
                     m_sub,
                     s_sub,
@@ -660,6 +667,7 @@ class Continuum4Model(nn.Module):
                     unbounded_threshold=unbounded_threshold,
                 )
                 refined_chunks.append(ref_sub)
+                z_world_chunks.append(zw_sub)
                 for hi, p_h in enumerate(preds_sub):
                     pred_chunks[hi].append(p_h)
                 for li, p_l in enumerate(step1_sub):
@@ -667,11 +675,16 @@ class Continuum4Model(nn.Module):
 
                 # 2. Chunk-boundary Muon-orthogonalized Elastic update on Predictive Gap e_t!
                 if use_ulacet:
-                    write_targets = e_sub if self.cfg.fast_write_surprise_only else c_sub
-                    # Smooth surprise write weight in (0, 2) centered around unit normalized surprise
+                    # Deep cross-depth uTTT write (arXiv:2610.05484): blend deep Lane 2 state into keys/values
+                    if self.cfg.fast_deep_write:
+                        write_keys = c_sub + 0.5 * zm_sub
+                        write_targets = (e_sub + 0.5 * (zm_sub - c_hat_slow[:, start:end, :])) if self.cfg.fast_write_surprise_only else zm_sub
+                    else:
+                        write_keys = c_sub
+                        write_targets = e_sub if self.cfg.fast_write_surprise_only else c_sub
                     s_gate = 2.0 * torch.sigmoid((s_sub - 0.75) * 2.0)
                     fast_state, ulacet_diag = self.fast_pool.update_chunk(
-                        keys_x=c_sub,
+                        keys_x=write_keys,
                         gap_targets=write_targets,
                         surprise_weights=s_gate,
                         state=fast_state,
@@ -680,11 +693,12 @@ class Continuum4Model(nn.Module):
                     )
 
             refined_concepts = torch.cat(refined_chunks, dim=1)
+            z_world_all = torch.cat(z_world_chunks, dim=1)
             world_preds = [torch.cat(pc, dim=1) for pc in pred_chunks]
             step1_per_loop = [torch.cat(lc, dim=1) for lc in loop_step1_chunks]
         else:
             ulacet_diag = {}
-            refined_concepts, world_preds, step1_per_loop = self._run_core_chunk(
+            refined_concepts, world_preds, step1_per_loop, z_world_all, _ = self._run_core_chunk(
                 concepts, c_mask, surprise, None, n_loops, unbounded_threshold=unbounded_threshold
             )
 
@@ -728,11 +742,13 @@ class Continuum4Model(nn.Module):
             ce_loss = _chunked_lm_cross_entropy(h_final, self.lm_head.weight, targets)
 
         # Pillar 3: Collapse-Free SIGReg + Multi-Horizon World Prediction
+        # When sigreg_on_world_lane=True (mHC Lane-Split!), anchor Lane 1 (z_world) without over-whitening Lane 0/c_t!
+        manifold_tensor = z_world_all if self.cfg.sigreg_on_world_lane else concepts
         sigreg_loss = (
-            self.sigreg(concepts, mask=c_mask) if self.cfg.use_sigreg else ce_loss.new_zeros(())
+            self.sigreg(manifold_tensor, mask=c_mask) if self.cfg.use_sigreg else ce_loss.new_zeros(())
         )
         world_loss = (
-            self._compute_world_loss(world_preds, concepts, c_mask) + 0.5 * slow_prior_loss
+            self._compute_world_loss(world_preds, manifold_tensor, c_mask) + 0.5 * slow_prior_loss
             if self.cfg.use_world_model
             else ce_loss.new_zeros(())
         )
@@ -744,7 +760,7 @@ class Continuum4Model(nn.Module):
             denom_1 = valid_1.sum().clamp_min(1.0)
             loop_mses = []
             for li, pred_1 in enumerate(step1_per_loop):
-                mse_l = (pred_1[:, :-1, :] - concepts[:, 1:, :].detach()).float().square().mean(dim=-1)
+                mse_l = (pred_1[:, :-1, :] - manifold_tensor[:, 1:, :].detach()).float().square().mean(dim=-1)
                 mse_mean = (mse_l * valid_1).sum() / denom_1
                 loop_mses.append(mse_mean)
                 if return_diagnostics:
@@ -753,7 +769,7 @@ class Continuum4Model(nn.Module):
             if return_diagnostics:
                 metrics["loop_monotonic_gain"] = float((loop_mses[0] - loop_mses[-1]).item())
 
-        ratio_loss = packet.ratio_loss if self.cfg.use_dynamic_chunking else ce_loss.new_zeros(())
+        ratio_loss = packet.ratio_loss if self.chunker.mode == "hnet" else ce_loss.new_zeros(())
 
         total_loss = (
             ce_loss
@@ -765,8 +781,8 @@ class Continuum4Model(nn.Module):
 
         concepts_for_diag = None
         if return_diagnostics:
-            metrics.update(compute_collapse_diagnostics(concepts, mask=c_mask))
-            concepts_for_diag = concepts.detach()[c_mask.bool()].cpu()
+            metrics.update(compute_collapse_diagnostics(manifold_tensor, mask=c_mask))
+            concepts_for_diag = manifold_tensor.detach()[c_mask.bool()].cpu()
             if fast_state is not None:
                 metrics["fast_state_mb_per_seq"] = fast_state.bytes_per_sequence() / (1024.0 * 1024.0)
         elif return_concepts_only:
@@ -774,7 +790,7 @@ class Continuum4Model(nn.Module):
             metrics["mean_surprise"] = float(
                 ((surprise * c_mask.float()).sum() / c_mask.float().sum().clamp_min(1.0)).item()
             )
-            concepts_for_diag = concepts.detach()[c_mask.bool()].cpu()
+            concepts_for_diag = manifold_tensor.detach()[c_mask.bool()].cpu()
             if fast_state is not None:
                 metrics["fast_state_mb_per_seq"] = fast_state.bytes_per_sequence() / (1024.0 * 1024.0)
 

@@ -58,14 +58,20 @@ class RealTextBatcher:
         split: str = "train",
         seq_len: int = 512,
         seed: int = 42,
-        max_cached_tokens: int = 4_000_000,
+        max_cached_tokens: int = 25_000_000,
+        byte_mode: bool = False,
     ) -> None:
-        import tiktoken
         from datasets import load_dataset
 
         self.seq_len = seq_len
-        self.enc = tiktoken.get_encoding("gpt2")
-        self.eot = self.enc.eot_token
+        self.byte_mode = byte_mode
+        if not byte_mode:
+            import tiktoken
+            self.enc = tiktoken.get_encoding("gpt2")
+            self.eot = self.enc.eot_token
+        else:
+            self.enc = None
+            self.eot = 0
 
         kwargs = {"split": split, "streaming": True}
         if dataset_config is not None:
@@ -76,28 +82,33 @@ class RealTextBatcher:
         if split == "train":
             ds = ds.shuffle(seed=seed, buffer_size=2048)
 
-        # Pre-tokenize a clean contiguous ring buffer in RAM for fast, zero-stall GPU feeding
-        tokens: List[int] = []
+        # Store as compact int32 (half RAM of int64: 25M tokens = 100 MB!)
+        chunks: List[np.ndarray] = []
+        total = 0
         for row in ds:
             text = row.get("text") or row.get("content") or ""
             if not text:
                 continue
-            tokens.extend(self.enc.encode_ordinary(text))
-            tokens.append(self.eot)
-            if len(tokens) >= max_cached_tokens:
+            if byte_mode:
+                arr = np.frombuffer(text.encode("utf-8", errors="ignore"), dtype=np.uint8).astype(np.int32)
+            else:
+                arr = np.asarray(self.enc.encode_ordinary(text) + [self.eot], dtype=np.int32)
+            chunks.append(arr)
+            total += arr.size
+            if total >= max_cached_tokens:
                 break
 
-        if len(tokens) < seq_len + 2:
-            raise RuntimeError(f"Loaded too few tokens ({len(tokens)}) from {dataset_name}")
+        if total < seq_len + 2:
+            raise RuntimeError(f"Loaded too few tokens ({total}) from {dataset_name}")
 
-        self.data = np.asarray(tokens, dtype=np.int64)
+        self.data = np.concatenate(chunks)[:max_cached_tokens]
         self.rng = np.random.default_rng(seed)
 
     def next_batch(self, batch_size: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         max_start = len(self.data) - (self.seq_len + 1)
         starts = self.rng.integers(0, max_start, size=batch_size)
         batch = np.stack([self.data[s : s + self.seq_len + 1] for s in starts], axis=0)
-        t = torch.from_numpy(batch).to(device)
+        t = torch.from_numpy(batch).to(device=device, dtype=torch.long)
         return t[:, :-1], t[:, 1:]
 
 
@@ -105,11 +116,12 @@ def make_text_batchers(
     dataset: str = "tinystories",
     seq_len: int = 512,
     vocab_size: int = 50257,
-    train_tokens: int = 6_000_000,
-    val_tokens: int = 400_000,
+    train_tokens: int = 25_000_000,
+    val_tokens: int = 500_000,
     seed: int = 42,
+    byte_mode: bool = False,
 ):
-    """Build (train_batcher, val_batcher) for Colab real text or offline synthetic smoke tests."""
+    """Build (train_batcher, val_batcher) with 25M-token single-pass buffer (no epoch overfitting)."""
     if dataset == "synthetic":
         return (
             SyntheticStructuredTextBatcher(vocab_size=vocab_size, seq_len=seq_len, seed=seed),
@@ -117,14 +129,15 @@ def make_text_batchers(
         )
     if dataset == "tinystories":
         train_b = RealTextBatcher(
-            "roneneldan/TinyStories", split="train", seq_len=seq_len, seed=seed, max_cached_tokens=train_tokens
+            "roneneldan/TinyStories", split="train", seq_len=seq_len, seed=seed,
+            max_cached_tokens=train_tokens, byte_mode=byte_mode,
         )
         val_b = RealTextBatcher(
-            "roneneldan/TinyStories", split="validation", seq_len=seq_len, seed=seed + 1, max_cached_tokens=val_tokens
+            "roneneldan/TinyStories", split="validation", seq_len=seq_len, seed=seed + 1,
+            max_cached_tokens=val_tokens, byte_mode=byte_mode,
         )
         return train_b, val_b
     if dataset == "fineweb_edu":
-        # Sample-10BT streaming slice of FineWeb-Edu (carve val from distinct seed/offset)
         full = RealTextBatcher(
             "HuggingFaceFW/fineweb-edu",
             dataset_config="sample-10BT",
@@ -132,10 +145,12 @@ def make_text_batchers(
             seq_len=seq_len,
             seed=seed,
             max_cached_tokens=train_tokens + val_tokens,
+            byte_mode=byte_mode,
         )
         split_idx = len(full.data) - val_tokens
         val_b = object.__new__(RealTextBatcher)
         val_b.seq_len = seq_len
+        val_b.byte_mode = byte_mode
         val_b.data = full.data[split_idx:].copy()
         val_b.rng = np.random.default_rng(seed + 777)
         full.data = full.data[:split_idx].copy()
@@ -291,28 +306,43 @@ class MultiChunkRulerGenerator:
         self.TOK_NOISE_START = 16 + n_keys + n_values
         self.TOK_NOISE_END = max(self.TOK_NOISE_START + 16, vocab_size - 1)
 
+    def bag_of_values_ceiling_pct(self) -> float:
+        """Exact accuracy of guessing uniformly among the N seen values (zero key->value binding)."""
+        n = float(self.n_needles)
+        v = float(self.n_values)
+        return 100.0 * (1.0 / n + ((n - 1.0) / n) * (1.0 / v))
+
     def next_batch(
         self,
         batch_size: int,
         device: torch.device,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns (input_ids, targets, ans_positions (B, N), zone_ids (B, N) in 0..3)."""
+        single_query_only: bool = False,
+        return_seen_vals: bool = False,
+    ):
+        """Returns (input_ids, targets, ans_positions, zone_ids[, seen_value_tokens]).
+
+        When `single_query_only=True`, places ONLY ONE query at the end of Chunk 3
+        with ZERO prior revealed answers — 100% eliminating the H_N/N process-of-elimination
+        confound to prove genuine key->value associative binding!
+        """
         n = self.n_needles
+        q_count = 1 if single_query_only else n
         chunk_len = self.seq_len // 4
-        query_block = n * 4  # [QUERY k ANS v] * n
+        query_block = n * 4  # Keep binding positions identical across dense & single-query!
         query_start = self.seq_len - query_block - 2
 
         x = self.rng.integers(self.TOK_NOISE_START, self.TOK_NOISE_END, size=(batch_size, self.seq_len))
         y = np.full((batch_size, self.seq_len), -100, dtype=np.int64)
-        ans_pos = np.zeros((batch_size, n), dtype=np.int64)
-        zones = np.zeros((batch_size, n), dtype=np.int64)
+        ans_pos = np.zeros((batch_size, q_count), dtype=np.int64)
+        zones = np.zeros((batch_size, q_count), dtype=np.int64)
+        seen_vals = np.zeros((batch_size, n), dtype=np.int64)
 
         for b in range(batch_size):
             keys = self.rng.choice(self.n_keys, size=n, replace=False)
             vals = self.rng.integers(0, self.n_values, size=n)
+            seen_vals[b] = self.TOK_VAL_START + vals
             needle_zones = np.repeat(np.arange(4), self.needles_per_zone)
 
-            # Place 2 bindings cleanly inside each chunk zone without overlap
             for z in range(4):
                 z_lo = z * chunk_len + 6
                 z_hi = (z + 1) * chunk_len - 10 if z < 3 else query_start - 8
@@ -325,8 +355,7 @@ class MultiChunkRulerGenerator:
                     x[b, p + 1] = self.TOK_KEY_START + int(keys[idx])
                     x[b, p + 2] = self.TOK_VAL_START + int(vals[idx])
 
-            # Ask ALL 8 queries in shuffled order at the end of Chunk 3
-            order = self.rng.permutation(n)
+            order = self.rng.permutation(n)[:q_count]
             for qi, idx in enumerate(order):
                 qp = query_start + qi * 4
                 x[b, qp] = self.TOK_QUERY
@@ -337,9 +366,12 @@ class MultiChunkRulerGenerator:
                 ans_pos[b, qi] = qp + 2
                 zones[b, qi] = int(needle_zones[idx])
 
-        return (
+        out = (
             torch.from_numpy(x).to(device),
             torch.from_numpy(y).to(device),
             torch.from_numpy(ans_pos).to(device),
             torch.from_numpy(zones).to(device),
         )
+        if return_seen_vals:
+            return (*out, torch.from_numpy(seen_vals).to(device))
+        return out
