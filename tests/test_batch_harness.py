@@ -123,6 +123,9 @@ def test_rendered_batch_configs_schema_and_shared_shard() -> None:
         assert "CLOUDSDK_METRICS_REQUEST_ATTRIBUTION" not in script
         assert "export PATH=" in script
         assert "export HOME=" in script
+        assert "export PYTHONUNBUFFERED=1" in script
+        assert "export HF_HUB_DISABLE_XET=1" in script
+        assert "pyarrow" in script
         assert 'PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"' in script
         assert "python3-venv" in script
         if name in ("exp6", "exp7", "exp4"):
@@ -144,23 +147,80 @@ def test_batch_script_syntax_and_unset_path_venv(tmp_path: Path) -> None:
     chk = subprocess.run(["/bin/bash", "-n"], input=script, text=True, capture_output=True)
     assert chk.returncode == 0, chk.stderr
 
-    # Extract header exports & PYTHON_BIN line and execute with PATH and HOME stripped from envp.
+    # Run actual header lines from generated script + venv creation with PATH and HOME stripped.
+    header_lines = [
+        ln
+        for ln in script.splitlines()
+        if ln.startswith(("set -", "export PATH=", "export PYTHONUNBUFFERED=", "export HF_HUB_DISABLE_XET=", "free -m", "df -h"))
+    ]
     venv_dir = tmp_path / "c4_venv"
     probe = "\n".join(
-        [
-            "set -euo pipefail",
-            'export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"',
+        header_lines
+        + [
             f'export HOME="${{HOME:-{tmp_path / "c4_home"}}}"',
             'mkdir -p "$HOME"',
             'PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"',
             'SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi',
             f'"$PYTHON_BIN" -m venv --without-pip "{venv_dir}"',
-            f'test -x "{venv_dir}/bin/python"',
+            f'source "{venv_dir}/bin/activate"',
+            'python -c "import os, sys; assert sys.executable and os.environ.get(\'HF_HUB_DISABLE_XET\') == \'1\'"',
         ]
     )
     clean_env = {k: v for k, v in os.environ.items() if k not in ("PATH", "HOME")}
     res = subprocess.run(["/bin/bash", "-c", probe], env=clean_env, text=True, capture_output=True)
     assert res.returncode == 0, res.stderr
+    assert "[batch] Host RAM:" in res.stdout
+    assert "[batch] /tmp disk:" in res.stdout
+
+
+def test_data_np_low_ram_streaming_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify FineWeb Parquet routing, deterministic reservoir shuffle, pre-allocated int32, and generator cleanup."""
+    import importlib.util
+    import numpy as np
+
+    mod_path = REPO_ROOT / "src" / "continuum4_jax" / "data_np.py"
+    spec = importlib.util.spec_from_file_location("_test_data_np", mod_path)
+    assert spec is not None and spec.loader is not None
+    dnp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dnp)
+
+    assert dnp._fineweb_parquet_subdir("HuggingFaceFW/fineweb-edu", "sample-10BT") == "sample/10BT"
+    assert dnp._fineweb_parquet_subdir("HuggingFaceFW/fineweb-edu", "sample-100BT") == "sample/100BT"
+    assert dnp._fineweb_parquet_subdir("roneneldan/TinyStories", None) is None
+
+    # Determinism + flush completeness of reservoir shuffle
+    src = [f"doc-{i:03d}" for i in range(50)]
+    a = list(dnp._reservoir_shuffle_texts(iter(src), seed=42, shuffle=True, buffer_size=8))
+    b = list(dnp._reservoir_shuffle_texts(iter(src), seed=42, shuffle=True, buffer_size=8))
+    assert a == b and sorted(a) == src and a != src
+
+    # Verify early break inside RealTextBatcher triggers raw Parquet generator cleanup (`finally:`)
+    closed = {"flag": False}
+
+    def fake_pq_iter(**kwargs):
+        try:
+            i = 0
+            while True:
+                yield f"sample document number {i} with educational text. "
+                i += 1
+        finally:
+            closed["flag"] = True
+
+    monkeypatch.setattr(dnp, "_iter_hf_parquet_texts", fake_pq_iter)
+    cp = tmp_path / "fw_test.npy"
+    rb = dnp.RealTextBatcher(
+        dataset_name="HuggingFaceFW/fineweb-edu",
+        dataset_config="sample-10BT",
+        split="train",
+        seq_len=16,
+        seed=42,
+        max_cached_tokens=512,
+        byte_mode=True,
+        cache_path=str(cp),
+    )
+    assert closed["flag"] is True, "Temp Parquet generator must be closed immediately on early stop"
+    assert rb.data.shape == (512,) and rb.data.dtype == np.int32
+    assert cp.exists() and np.array_equal(np.load(cp), rb.data)
 
 
 def test_extract_elapsed_seconds_stockout_vs_running() -> None:

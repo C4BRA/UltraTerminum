@@ -419,12 +419,12 @@ def build_batch_script(
     pip_block = (
         'pip install --quiet --upgrade pip\n'
         'pip install --quiet "jax[tpu]" -f https://storage.googleapis.com/jax-releases/libtpu_releases.html\n'
-        'pip install --quiet flax optax numpy tiktoken datasets huggingface_hub\n'
+        'pip install --quiet flax optax numpy pyarrow tiktoken datasets huggingface_hub\n'
         'python -c "import jax; devs = jax.devices(); print(\'JAX devices:\', devs); assert len(devs) >= 1"\n'
         if preset.needs_tpu_deps
         else (
             'pip install --quiet --upgrade pip\n'
-            'pip install --quiet numpy tiktoken datasets huggingface_hub\n'
+            'pip install --quiet numpy pyarrow tiktoken datasets huggingface_hub\n'
         )
     )
 
@@ -450,8 +450,12 @@ def build_batch_script(
         "set -euo pipefail",
         'export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"',
         'export HOME="${HOME:-/tmp/c4_home}"',
+        "export PYTHONUNBUFFERED=1",
+        "export HF_HUB_DISABLE_XET=1",
         'mkdir -p "$HOME"',
         'echo "[batch] Start UTC: $(date -u +%Y-%m-%dT%H:%M:%SZ) | host=$(hostname)"',
+        'free -m | awk \'/^Mem:/{printf "[batch] Host RAM: used=%s/%sMiB avail=%sMiB\\n", $3, $2, $7}\'',
+        'df -h /tmp | awk \'NR==2{printf "[batch] /tmp disk: avail=%s/%s (%s used)\\n", $4, $2, $5}\'',
         f"export RUN_ID={shlex.quote(run_id)}",
         'export RUN_GCS_DIR="/mnt/disks/gcs/runs/${RUN_ID}"',
         'mkdir -p "$RUN_GCS_DIR" /tmp/work',

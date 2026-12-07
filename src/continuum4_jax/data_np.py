@@ -11,10 +11,153 @@ Features:
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
+import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 import numpy as np
+
+
+def _fineweb_parquet_subdir(dataset_name: str, dataset_config: Optional[str]) -> Optional[str]:
+    """Map FineWeb-Edu sample configs (e.g. 'sample-10BT') to their Hub Parquet folder."""
+    if dataset_name == "HuggingFaceFW/fineweb-edu" and dataset_config and dataset_config.startswith("sample-"):
+        return f"sample/{dataset_config.split('-', 1)[1]}"
+    return None
+
+
+def _reservoir_shuffle_texts(
+    raw_iter: Iterator[str],
+    seed: int,
+    shuffle: bool,
+    buffer_size: int = 2048,
+) -> Iterator[str]:
+    """Bounded-memory streaming reservoir shuffle (`~8 MB` for 2048 FineWeb-Edu docs)."""
+    try:
+        if not shuffle or buffer_size <= 1:
+            for text in raw_iter:
+                if text:
+                    yield text
+            return
+        rng = np.random.default_rng(seed)
+        buf: List[str] = []
+        for text in raw_iter:
+            if not text:
+                continue
+            if len(buf) < buffer_size:
+                buf.append(text)
+            else:
+                idx = int(rng.integers(0, buffer_size))
+                yield buf[idx]
+                buf[idx] = text
+        if buf:
+            for idx in rng.permutation(len(buf)):
+                yield buf[int(idx)]
+    finally:
+        close_fn = getattr(raw_iter, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def _iter_hf_parquet_texts(
+    dataset_name: str,
+    subdir: str,
+    seed: int,
+    shuffle: bool,
+    tmp_root: Optional[str] = None,
+    batch_size: int = 512,
+) -> Iterator[str]:
+    """Download one Parquet shard at a time to local disk and read ONLY the `text` column.
+
+    Avoids `datasets` Parquet background prefetching holding multiple 2.15 GB compressed shards
+    (16+ GiB decompressed Arrow tables) in RAM on 16 GiB CPU VMs (which causes Cloud Batch
+    exit code 50002 swapless page-cache thrashing).
+    """
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi()
+    entries = list(api.list_repo_tree(repo_id=dataset_name, path_in_repo=subdir, repo_type="dataset"))
+    files = sorted(
+        e.path for e in entries if getattr(e, "path", "").endswith(".parquet")
+    )
+    if not files:
+        raise RuntimeError(f"No .parquet files found under {dataset_name}/{subdir}")
+    if shuffle:
+        rng = np.random.default_rng(seed)
+        files = [files[int(i)] for i in rng.permutation(len(files))]
+
+    base_tmp = tmp_root if (tmp_root and Path(tmp_root).is_dir()) else None
+    for idx, rel_path in enumerate(files):
+        td = tempfile.mkdtemp(prefix="c4_pq_", dir=base_tmp)
+        pf = None
+        try:
+            t_dl = time.monotonic()
+            print(
+                f"[data_np] Downloading shard {idx + 1}/{len(files)}: {dataset_name}/{rel_path}",
+                flush=True,
+            )
+            local_file = hf_hub_download(
+                repo_id=dataset_name,
+                repo_type="dataset",
+                filename=rel_path,
+                local_dir=td,
+            )
+            sz_mb = Path(local_file).stat().st_size / 1e6
+            print(
+                f"[data_np] Downloaded {rel_path} ({sz_mb:.1f} MB) in {time.monotonic() - t_dl:.1f}s; streaming `text` column",
+                flush=True,
+            )
+            pf = pq.ParquetFile(local_file, memory_map=True)
+            col_name = "text" if "text" in pf.schema_arrow.names else (
+                "content" if "content" in pf.schema_arrow.names else pf.schema_arrow.names[0]
+            )
+            batch_i = 0
+            for rb in pf.iter_batches(batch_size=batch_size, columns=[col_name], use_threads=False):
+                vals = rb.column(0).to_pylist()
+                del rb
+                for v in vals:
+                    if v:
+                        yield str(v)
+                del vals
+                batch_i += 1
+                if batch_i % 16 == 0:
+                    pa.default_memory_pool().release_unused()
+        finally:
+            if pf is not None:
+                close_pf = getattr(pf, "close", None)
+                if callable(close_pf):
+                    close_pf()
+                del pf
+            pa.default_memory_pool().release_unused()
+            shutil.rmtree(td, ignore_errors=True)
+
+
+def _iter_hf_datasets_texts(
+    dataset_name: str,
+    dataset_config: Optional[str],
+    split: str,
+    seed: int,
+) -> Iterator[str]:
+    """Generic HuggingFace `datasets` streaming fallback (e.g. TinyStories)."""
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    from datasets import load_dataset
+
+    kwargs = {"split": split, "streaming": True}
+    ds = (
+        load_dataset(dataset_name, dataset_config, **kwargs)
+        if dataset_config is not None
+        else load_dataset(dataset_name, **kwargs)
+    )
+    if split == "train":
+        ds = ds.shuffle(seed=seed, buffer_size=2048)
+    for row in ds:
+        text = row.get("text") or row.get("content") or ""
+        if text:
+            yield text
 
 
 class SyntheticStructuredTextBatcher:
@@ -68,12 +211,13 @@ class RealTextBatcher:
         if cache_path is not None and Path(cache_path).exists():
             arr = np.load(cache_path, mmap_mode=None)
             if arr.size >= max_cached_tokens:
-                print(f"[data_np] Loaded cached shard {cache_path} ({max_cached_tokens/1e6:.2f}M / {arr.size/1e6:.2f}M tok)")
+                print(
+                    f"[data_np] Loaded cached shard {cache_path} ({max_cached_tokens/1e6:.2f}M / {arr.size/1e6:.2f}M tok)",
+                    flush=True,
+                )
                 self.data = np.ascontiguousarray(arr[:max_cached_tokens], dtype=np.int32)
                 self._init_windows(seed)
                 return
-
-        from datasets import load_dataset
 
         if not byte_mode:
             import tiktoken
@@ -83,30 +227,67 @@ class RealTextBatcher:
             enc = None
             eot = 0
 
-        kwargs = {"split": split, "streaming": True}
-        ds = load_dataset(dataset_name, dataset_config, **kwargs) if dataset_config is not None else load_dataset(dataset_name, **kwargs)
-        if split == "train":
-            ds = ds.shuffle(seed=seed, buffer_size=2048)
+        pq_subdir = _fineweb_parquet_subdir(dataset_name, dataset_config)
+        if pq_subdir is not None:
+            tmp_root = str(Path(cache_path).parent) if cache_path is not None else None
+            if tmp_root is not None:
+                Path(tmp_root).mkdir(parents=True, exist_ok=True)
+            raw_iter = _iter_hf_parquet_texts(
+                dataset_name=dataset_name,
+                subdir=pq_subdir,
+                seed=seed,
+                shuffle=(split == "train"),
+                tmp_root=tmp_root,
+            )
+            text_iter: Iterator[str] = _reservoir_shuffle_texts(
+                raw_iter, seed=seed, shuffle=(split == "train"), buffer_size=2048
+            )
+        else:
+            text_iter = _iter_hf_datasets_texts(dataset_name, dataset_config, split, seed)
 
-        chunks: List[np.ndarray] = []
+        # Pre-allocate flat int32 buffer (224 MB for 56M tok) to avoid 2x np.concatenate RAM spike.
+        data = np.empty(max_cached_tokens, dtype=np.int32)
         total = 0
-        for row in ds:
-            text = row.get("text") or row.get("content") or ""
-            if not text:
-                continue
-            if byte_mode:
-                arr = np.frombuffer(text.encode("utf-8", errors="ignore"), dtype=np.uint8).astype(np.int32)
-            else:
-                arr = np.asarray(enc.encode_ordinary(text) + [eot], dtype=np.int32)
-            chunks.append(arr)
-            total += arr.size
-            if total >= max_cached_tokens:
-                break
+        t0 = time.monotonic()
+        log_every = (
+            max(1, min(5_000_000, max_cached_tokens // 4))
+            if max_cached_tokens >= 100_000
+            else max_cached_tokens + 1
+        )
+        next_log = log_every
+        try:
+            for text in text_iter:
+                if not text:
+                    continue
+                if byte_mode:
+                    arr = np.frombuffer(text.encode("utf-8", errors="ignore"), dtype=np.uint8)
+                else:
+                    toks = enc.encode_ordinary(text)
+                    toks.append(eot)
+                    arr = np.asarray(toks, dtype=np.int32)
+                take = min(int(arr.size), max_cached_tokens - total)
+                if take > 0:
+                    data[total : total + take] = arr[:take]
+                    total += take
+                if total >= next_log and total < max_cached_tokens:
+                    dt_s = max(time.monotonic() - t0, 1e-6)
+                    print(
+                        f"[data_np] Tokenized {total/1e6:.2f}M / {max_cached_tokens/1e6:.2f}M tok "
+                        f"({100.0 * total / max_cached_tokens:.1f}%) | {dt_s:.1f}s | {total/dt_s/1e3:.1f}k tok/s",
+                        flush=True,
+                    )
+                    next_log += log_every
+                if total >= max_cached_tokens:
+                    break
+        finally:
+            close_fn = getattr(text_iter, "close", None)
+            if callable(close_fn):
+                close_fn()
 
         if total < seq_len + 2:
             raise RuntimeError(f"Loaded too few tokens ({total}) from {dataset_name}")
 
-        self.data = np.concatenate(chunks)[:max_cached_tokens].astype(np.int32, copy=False)
+        self.data = data if total == max_cached_tokens else np.ascontiguousarray(data[:total], dtype=np.int32)
 
         if cache_path is not None:
             cp = Path(cache_path)
@@ -114,7 +295,12 @@ class RealTextBatcher:
             tmp = cp.with_suffix(".tmp.npy")
             np.save(tmp, self.data)
             os.replace(tmp, cp)
-            print(f"[data_np] Saved shard cache -> {cp} ({self.data.nbytes / 1e6:.1f} MB)")
+            dt_s = max(time.monotonic() - t0, 1e-6)
+            print(
+                f"[data_np] Saved shard cache -> {cp} ({self.data.nbytes / 1e6:.1f} MB, "
+                f"{total/1e6:.2f}M tok in {dt_s:.1f}s)",
+                flush=True,
+            )
 
         self._init_windows(seed)
 
