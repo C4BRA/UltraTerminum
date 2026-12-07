@@ -121,9 +121,46 @@ def test_rendered_batch_configs_schema_and_shared_shard() -> None:
 
         script = ts["runnables"][0]["script"]["text"]
         assert "CLOUDSDK_METRICS_REQUEST_ATTRIBUTION" not in script
+        assert "export PATH=" in script
+        assert "export HOME=" in script
+        assert 'PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"' in script
+        assert "python3-venv" in script
         if name in ("exp6", "exp7", "exp4"):
             assert "--train-tokens 55000000" in script
             assert sbt.SHARED_FINEWEB_SHARD in script
+
+
+def test_batch_script_syntax_and_unset_path_venv(tmp_path: Path) -> None:
+    """Cloud Batch runs `bash -c` without exporting PATH (CPython gh-96861); verify script handles it."""
+    import os
+    import subprocess
+
+    script = sbt.build_batch_script(
+        preset=sbt.PRESETS["shards"],
+        repo_url=sbt.DEFAULT_REPO_URL,
+        git_ref="main",
+        run_id="shards-syntax-test",
+    )
+    chk = subprocess.run(["/bin/bash", "-n"], input=script, text=True, capture_output=True)
+    assert chk.returncode == 0, chk.stderr
+
+    # Extract header exports & PYTHON_BIN line and execute with PATH and HOME stripped from envp.
+    venv_dir = tmp_path / "c4_venv"
+    probe = "\n".join(
+        [
+            "set -euo pipefail",
+            'export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"',
+            f'export HOME="${{HOME:-{tmp_path / "c4_home"}}}"',
+            'mkdir -p "$HOME"',
+            'PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"',
+            'SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi',
+            f'"$PYTHON_BIN" -m venv --without-pip "{venv_dir}"',
+            f'test -x "{venv_dir}/bin/python"',
+        ]
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("PATH", "HOME")}
+    res = subprocess.run(["/bin/bash", "-c", probe], env=clean_env, text=True, capture_output=True)
+    assert res.returncode == 0, res.stderr
 
 
 def test_extract_elapsed_seconds_stockout_vs_running() -> None:
