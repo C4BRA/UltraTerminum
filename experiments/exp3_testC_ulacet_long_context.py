@@ -1,33 +1,21 @@
-"""Experiment 3 v3 (Kill-Test C): Confound-Free uLaCET-MoE Chunk-Seam Associative Recall.
+"""Experiment 3 v4 (Kill-Test C): Fast Aux-Loss-Free Single-Query uLaCET-MoE Recall.
 
-Fixes the Round-2 8-query process-of-elimination confound (H_8 / 8 = 33.97%) by evaluating
-every trained arm on BOTH:
-    1. Dense 8-query evaluation (for direct comparability with Round 2).
-    2. STRICT SINGLE-QUERY evaluation (`single_query_only=True`): exactly ONE query at the
-       start of the query block with ZERO prior revealed answers (100% in-distribution with
-       query #0 of training sequences due to strict causality).
-    3. `in_bag_rate` diagnostic: fraction of model predictions belonging to the sequence's
-       8 seen value tokens (separates ungrounded guessing from bag-of-values memorization
-       from genuine key -> value associative binding!).
+Fixes Round-3 Exp 3 bottlenecks and incorporates Round-3's 3-seed finding (`FullTarget` beat
+`GAP` on 3/3 seeds: 17.8% vs 8.2% single-query cross-chunk accuracy):
+    1. Disables `SIGReg` (`0.10`) & `world_loss` (`0.05`) BY DEFAULT (`--enable-aux-losses` opt-in)
+       so auxiliary losses don't drown 8/512 (1.56%) sparse key->value retrieval targets.
+    2. Bumps default `--batch-size 64` (better L4 utilization) and defaults to `--seeds 42`
+       for fast screening (pass `--seeds 42,43,44` to confirm any winner!).
+    3. Tests `C4-uLaCET-FullTarget-DeepWrite` (cross-depth uTTT write WITHOUT noisy `GAP` subtraction)
+       alongside `FullAttn-UpperBound`, `C4-NoFastMem`, `C4-uLaCET-FullTarget`, and `C4-uLaCET-GAP`.
 
-Reference ceilings (N=8 needles, V=32 values):
-    - Uniform guessing over 32 values:        3.125%  (in_bag_rate ~ 22.43%)
-    - Exact bag-of-values (no key binding):  15.234%  (in_bag_rate = 100%)
-    - Sequential 8-query elimination (H_8/8): 33.97%  (applies ONLY to dense 8q, NOT single-query!)
+Ceilings (N=8 needles, V=32 values):
+    - Uniform guessing:                       3.125%  (in_bag ~ 22.43%)
+    - Exact bag-of-values (zero key binding): 15.234% (in_bag = 100%)
+    - Dense 8q elimination (H_8/8):           33.97%  (applies ONLY to dense 8q, NOT single-query!)
 
-Arms (5):
-    1. FullAttn-UpperBound: Global unchunked Tier-1 attention (sanity ceiling)
-    2. C4-NoFastMem: Chunked Tier 1 + Tier 0 KDA only (no fast-weight pool)
-    3. C4-uLaCET-FullTarget: uLaCET-MoE writing raw concept c_t
-    4. C4-uLaCET-GAP-Muon-Elastic: Writing predictive gap e_t + Muon + Elastic Fisher
-    5. C4-uLaCET-GAP-DeepWrite: Cross-depth uTTT write blending deep Lane 2 state (`fast_deep_write=True`)
-
-Hard Kill-Criterion:
-    PASS iff best uLaCET arm achieves `sq_acc_cross_chunk_mean > 22.0%` (clearly above the
-    15.23% bag-of-values ceiling) AND beats `C4-NoFastMem` by >= +5.0 pts on single-query recall.
-
-Usage on Colab L4:
-    python experiments/exp3_testC_ulacet_long_context.py --preset reasoning --steps 1800 --seeds 42,43,44
+Usage on Colab L4 (~10-15 min for 1 screening seed):
+    python experiments/exp3_testC_ulacet_long_context.py --preset reasoning --steps 1500 --batch-size 64 --seeds 42
 """
 
 from __future__ import annotations
@@ -82,12 +70,12 @@ def eval_seam_profile(
         )
         if amp_dtype is not None:
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-                out = model(x, targets=y, return_diagnostics=True)
+                out = model(x, targets=y, return_diagnostics=False, return_concepts_only=True)
         else:
-            out = model(x, targets=y, return_diagnostics=True)
+            out = model(x, targets=y, return_diagnostics=False, return_concepts_only=True)
 
         b_idx = torch.arange(x.size(0), device=device).unsqueeze(1).expand_as(ans_pos)
-        preds = out.logits[b_idx, ans_pos].argmax(dim=-1)  # (B, Q)
+        preds = out.logits[b_idx, ans_pos].argmax(dim=-1)
         gold = y[b_idx, ans_pos]
         hits = preds == gold
         in_bag = (preds.unsqueeze(-1) == seen_vals.unsqueeze(1)).any(dim=-1)
@@ -130,11 +118,19 @@ def train_ruler_arm(
     eval_batches: int,
     sq_eval_batches: int,
     device: torch.device,
+    compile_model: bool = False,
 ) -> Dict[str, Any]:
     enable_fast_cuda_math(device)
     amp_dtype = get_autocast_dtype(device)
-    model = model.to(device)
-    opt = make_optimizer(model, lr=lr, weight_decay=0.02)
+    raw_model = model.to(device)
+    run_model: torch.nn.Module = raw_model
+    if compile_model and device.type == "cuda":
+        try:
+            run_model = torch.compile(raw_model, dynamic=False)
+        except Exception as exc:
+            print(f"[{name}] torch.compile failed ({exc}); running eager.")
+
+    opt = make_optimizer(raw_model, lr=lr, weight_decay=0.02)
     warmup = max(20, steps // 10)
     log_every = max(steps // 4, 1)
     if device.type == "cuda":
@@ -143,7 +139,7 @@ def train_ruler_arm(
     train_elapsed = 0.0
     total_tokens = 0
     t_seg = time.perf_counter()
-    model.train()
+    raw_model.train()
 
     for step in range(steps):
         cur_lr = cosine_lr(step, steps, lr, warmup_steps=warmup)
@@ -155,34 +151,34 @@ def train_ruler_arm(
         total_tokens += x.numel()
         if amp_dtype is not None:
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-                out = model(x, targets=y, return_diagnostics=False, need_logits=False)
+                out = run_model(x, targets=y, return_diagnostics=False, need_logits=False)
         else:
-            out = model(x, targets=y, return_diagnostics=False, need_logits=False)
+            out = run_model(x, targets=y, return_diagnostics=False, need_logits=False)
         out.loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         opt.step()
-        model.post_optimizer_step(return_metrics=False)
+        raw_model.post_optimizer_step(return_metrics=False)
 
         if (step + 1) % log_every == 0 or step == steps - 1:
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             train_elapsed += time.perf_counter() - t_seg
-            ev = eval_seam_profile(model, val_gen_dense, batch_size=batch_size, n_batches=min(6, eval_batches), device=device, single_query_only=False)
-            sq = eval_seam_profile(model, val_gen_sq, batch_size=batch_size, n_batches=min(12, sq_eval_batches), device=device, single_query_only=True)
+            ev = eval_seam_profile(raw_model, val_gen_dense, batch_size=batch_size, n_batches=min(4, eval_batches), device=device, single_query_only=False)
+            sq = eval_seam_profile(raw_model, val_gen_sq, batch_size=batch_size, n_batches=min(8, sq_eval_batches), device=device, single_query_only=True)
             print(
-                f"[{name}] step {step+1}/{steps} | ce={out.ce_loss.item():.3f} "
+                f"[{name}] step {step+1}/{steps} ({train_elapsed:.0f}s) | ce={out.ce_loss.item():.3f} "
                 f"| dense_x={ev['acc_cross_chunk_mean']:.1f}% "
                 f"| sq_x={sq['sq_acc_cross_chunk_mean']:.1f}% (near={sq['sq_acc_near_chunk3']:.0f}%, in_bag={sq['sq_in_bag_rate']:.0f}%) "
                 f"| state={ev['fast_state_mb_per_seq']:.2f}MB"
             )
-            model.train()
+            raw_model.train()
             t_seg = time.perf_counter()
 
     peak_mb = torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0) if device.type == "cuda" else 0.0
-    final_dense = eval_seam_profile(model, val_gen_dense, batch_size=batch_size, n_batches=eval_batches, device=device, single_query_only=False)
-    final_sq = eval_seam_profile(model, val_gen_sq, batch_size=batch_size, n_batches=sq_eval_batches, device=device, single_query_only=True)
+    final_dense = eval_seam_profile(raw_model, val_gen_dense, batch_size=batch_size, n_batches=eval_batches, device=device, single_query_only=False)
+    final_sq = eval_seam_profile(raw_model, val_gen_sq, batch_size=batch_size, n_batches=sq_eval_batches, device=device, single_query_only=True)
     return {
-        "params": count_parameters(model),
+        "params": count_parameters(raw_model),
         "elapsed_sec": round(train_elapsed, 2),
         "tok_per_sec": round(total_tokens / max(train_elapsed, 1e-6), 1),
         "peak_vram_mb": round(peak_mb, 1),
@@ -215,17 +211,19 @@ def _aggregate_seeds(seed_runs: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Experiment 3 v3 (Kill-Test C): Confound-Free uLaCET-MoE Recall")
+    parser = argparse.ArgumentParser(description="Experiment 3 v4 (Kill-Test C): Aux-Loss-Free Single-Query uLaCET Recall")
     parser.add_argument("--preset", choices=["tiny", "reasoning", "micro"], default="reasoning")
     parser.add_argument("--seq-len", type=int, default=512)
-    parser.add_argument("--steps", type=int, default=1800)
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--lr", type=float, default=1.2e-3)
-    parser.add_argument("--eval-batches", type=int, default=16)
-    parser.add_argument("--sq-eval-batches", type=int, default=32, help="Single-query eval batches (32*32=1024 queries)")
-    parser.add_argument("--seeds", type=str, default="42,43,44", help="Comma-separated random seeds")
-    parser.add_argument("--skip-arms", type=str, default="", help="Comma-separated arm names to skip")
-    parser.add_argument("--out", type=str, default="runs/exp3_testC_summary.json")
+    parser.add_argument("--steps", type=int, default=1500)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=1.5e-3)
+    parser.add_argument("--eval-batches", type=int, default=8)
+    parser.add_argument("--sq-eval-batches", type=int, default=16, help="16 * 64 = 1024 single-query samples")
+    parser.add_argument("--enable-aux-losses", action="store_true", help="Re-enable SIGReg/WM (OFF by default)")
+    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--seeds", type=str, default="42", help="Use 42 for fast screen, 42,43,44 to confirm")
+    parser.add_argument("--skip-arms", type=str, default="")
+    parser.add_argument("--out", type=str, default="runs/exp3_v4_testC_summary.json")
     args = parser.parse_args()
 
     device = get_best_device()
@@ -245,12 +243,15 @@ def main() -> None:
         defaults = dict(
             vocab_size=vocab_size,
             max_seq_len=args.seq_len,
+            use_engram=False,
             use_dynamic_chunking=False,
             chunking_mode="none",
             chunk_core_always=True,
             fast_chunk_concepts=chunk_len,
             codec_swa_window=64,
             max_loops=1,
+            use_sigreg=args.enable_aux_losses,
+            use_world_model=args.enable_aux_losses,
         )
         defaults.update(kw)
         return fn(**defaults)
@@ -259,8 +260,8 @@ def main() -> None:
         ("FullAttn-UpperBound", mk(phase=2, chunk_core_always=False, use_ulacet_memory=False)),
         ("C4-NoFastMem", mk(phase=2, chunk_core_always=True, use_ulacet_memory=False)),
         ("C4-uLaCET-FullTarget", mk(phase=3, use_ulacet_memory=True, fast_write_surprise_only=False, fast_deep_write=False)),
-        ("C4-uLaCET-GAP-Muon-Elastic", mk(phase=3, use_ulacet_memory=True, fast_write_surprise_only=True, fast_deep_write=False)),
-        ("C4-uLaCET-GAP-DeepWrite", mk(phase=3, use_ulacet_memory=True, fast_write_surprise_only=True, fast_deep_write=True)),
+        ("C4-uLaCET-FullTarget-DeepWrite", mk(phase=3, use_ulacet_memory=True, fast_write_surprise_only=False, fast_deep_write=True)),
+        ("C4-uLaCET-GAP", mk(phase=3, use_ulacet_memory=True, fast_write_surprise_only=True, fast_deep_write=False)),
     ]
 
     skip_set = {s.strip() for s in args.skip_arms.split(",") if s.strip()}
@@ -279,11 +280,12 @@ def main() -> None:
             pc = count_parameters(model)
             print(
                 f"\n--- Arm: {name} | seed={s} | active={pc['active_neural_params']/1e6:.2f}M "
-                f"| chunk={chunk_len} (uniform={uniform_chance:.2f}%, bag_ceil={bag_ceiling:.2f}%) ---"
+                f"| aux={args.enable_aux_losses} | chunk={chunk_len} (bag_ceil={bag_ceiling:.2f}%) ---"
             )
             r = train_ruler_arm(
                 f"{name}[s{s}]", model, train_gen, val_dense, val_sq,
-                args.steps, args.batch_size, args.lr, args.eval_batches, args.sq_eval_batches, device,
+                args.steps, args.batch_size, args.lr, args.eval_batches, args.sq_eval_batches,
+                device, compile_model=args.compile,
             )
             r["seed"] = s
             seed_runs.append(r)
@@ -293,7 +295,7 @@ def main() -> None:
         results[name] = _aggregate_seeds(seed_runs)
 
     ulacet_candidates = [
-        k for k in ("C4-uLaCET-FullTarget", "C4-uLaCET-GAP-Muon-Elastic", "C4-uLaCET-GAP-DeepWrite")
+        k for k in ("C4-uLaCET-FullTarget", "C4-uLaCET-FullTarget-DeepWrite", "C4-uLaCET-GAP")
         if k in results
     ]
     if "C4-NoFastMem" in results and ulacet_candidates:
@@ -302,47 +304,36 @@ def main() -> None:
         best_arm = max(ulacet_candidates, key=lambda k: sq_m(k))
         best_sq = sq_m(best_arm)
         best_in_bag = sq_m(best_arm, "sq_in_bag_rate")
-        pass_ceil = best_sq > 22.0
-        pass_gap = (best_sq - nofast_sq) >= 5.0
+        fa_sq = sq_m("FullAttn-UpperBound") if "FullAttn-UpperBound" in results else None
 
         verdict: Dict[str, Any] = {
-            "test": "Test_C_uLaCET_ConfoundFree_SingleQuery_v3",
+            "test": "Test_C_uLaCET_ConfoundFree_SingleQuery_v4",
             "seeds": seeds,
+            "aux_losses_enabled": args.enable_aux_losses,
             "ceilings": {
                 "uniform_chance_pct": uniform_chance,
                 "bag_of_values_ceiling_pct": bag_ceiling,
                 "uniform_in_bag_chance_pct": uniform_in_bag,
                 "dense_8q_elimination_ceiling_pct": elim_ceiling,
             },
-            "full_attn_sq_cross_chunk_pct": sq_m("FullAttn-UpperBound") if "FullAttn-UpperBound" in results else None,
+            "full_attn_sq_cross_chunk_pct": fa_sq,
+            "full_attn_converged_ge_70pct": (fa_sq >= 70.0) if fa_sq is not None else None,
             "nofast_sq_cross_chunk_pct": nofast_sq,
             "best_ulacet_arm": best_arm,
             "best_ulacet_sq_cross_chunk_pct": best_sq,
             "best_ulacet_sq_in_bag_rate_pct": best_in_bag,
             "best_vs_nofast_sq_pts": round(best_sq - nofast_sq, 2),
             "best_vs_bag_ceiling_sq_pts": round(best_sq - bag_ceiling, 2),
-            "deepwrite_vs_gap_sq_pts": (
-                round(sq_m("C4-uLaCET-GAP-DeepWrite") - sq_m("C4-uLaCET-GAP-Muon-Elastic"), 2)
-                if ("C4-uLaCET-GAP-DeepWrite" in results and "C4-uLaCET-GAP-Muon-Elastic" in results)
-                else None
-            ),
-            "passed_above_22pct_bag_threshold": pass_ceil,
-            "passed_beats_nofast_by_5pts": pass_gap,
-            "passed": pass_ceil and pass_gap,
-            "summary": (
-                f"PASS: {best_arm} achieves {best_sq:.2f}% single-query cross-chunk recall "
-                f"(+{best_sq - bag_ceiling:.2f} pts above bag-of-values ceiling {bag_ceiling:.2f}%, "
-                f"+{best_sq - nofast_sq:.2f} pts vs NoFastMem)."
-                if (pass_ceil and pass_gap)
-                else f"FAIL: Best uLaCET arm ({best_arm}) scored {best_sq:.2f}% single-query cross-chunk recall "
-                f"(in_bag={best_in_bag:.1f}%, bag ceiling={bag_ceiling:.2f}%, NoFastMem={nofast_sq:.2f}%)."
-            ),
+            "passed_above_22pct_bag_threshold": best_sq > 22.0,
+            "passed_strict_40pct_bar": best_sq >= 40.0,
+            "passed_beats_nofast_by_5pts": (best_sq - nofast_sq) >= 5.0,
+            "passed": (best_sq > 22.0) and ((best_sq - nofast_sq) >= 5.0),
         }
     else:
-        verdict = {"test": "Test_C_uLaCET_ConfoundFree_SingleQuery_v3", "status": "partial_run", "completed_arms": list(results.keys())}
+        verdict = {"test": "Test_C_uLaCET_ConfoundFree_SingleQuery_v4", "status": "partial_run", "completed_arms": list(results.keys())}
 
     summary = {
-        "experiment": "Exp3_v3_KillTestC_uLaCET_LongContext",
+        "experiment": "Exp3_v4_KillTestC_uLaCET_LongContext",
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else str(device),
         "config": vars(args),

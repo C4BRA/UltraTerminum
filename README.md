@@ -1,53 +1,49 @@
 # UltraTerminum — Continuum-4 (`C4`) Experimental Suite
 
-**Continuum-4 (`C4`)** is a falsifiable PyTorch implementation of a four-pillar experimental neural architecture combining:
+**Continuum-4 (`C4`)** is a falsifiable PyTorch research suite testing a four-pillar neural architecture (`KDA/SWA`, `4-lane Birkhoff mHC` looped recurrence, `SIGReg + Weak-SIGReg` latent world model, `uLaCET-MoE` fast weights, and `Aux-Loss-Free Primal-Dual MoE`).
 
-1. **Multi-Timescale & Test-Time Memory (`Pillar 1`):** `Engram` $O(1)$ hashed static lookup + chunkwise WY `KDA` (channel-wise Gated DeltaNet) linear scan + **`uLaCET-MoE`** (globally shared fast-weight SwiGLU pool updated at concept chunks via 5-step **Muon** Newton-Schulz orthogonalization on Predictive Gaps $e_t$ with a diagonal **Fisher Elastic Anchor** and optional cross-depth Lane-2 write `fast_deep_write`).
-2. **Hierarchical Latent Recurrence (`Pillar 2`):** 4-lane **Birkhoff-Polytope `mHC`** (`sinkhorn_knopp`, spectral norm $\le 1$) + **`IterAdaLN`** + stride-$M$ slow strategic lane + **TRM** selective-detach deep improvement supervision.
-3. **Collapse-Free Latent World Models (`Pillar 3`):** **Epps-Pulley `SIGReg`** (`LeJEPA`) + **`Weak-SIGReg`** off-diagonal covariance & unit-std terms + parallel multi-horizon **`Fast LeWorldModel`** concept predictor emitting the causal **Predictive Gap** $e_t = c_t - \hat{c}^{\text{slow}}_t$ (supports both shared-concept regularization and `mHC` Lane-1 isolation `sigreg_on_world_lane`).
-4. **Sparse Conditional Routing (`Pillar 4`):** **Auxiliary-Loss-Free Primal-Dual MoE** (stacked 3D weights with fused `F.grouped_mm` on CUDA SM $\ge 8.0$ BF16) + strictly causal primal-dual **Fixed-Capacity Depth Buckets** (`100% / 50% / 25% / 12.5%`) + sparse fast-weight pool routing.
+> **v4 Pruned Status (after Rounds 1–3 on Colab T4/L4):**
+> - **Kept:** `KDA/SWA + GQA-MoE + 4-lane mHC` backbone (`8.858` vs `8.944` PPL `Baseline-MoE` on `19.66M` single-pass TinyStories tokens with `35.7%` fewer total params & `34.6%` less VRAM), `Aux-Loss-Free MoE` (`0` dead experts, fused `F.grouped_mm`), calibrated `SIGReg λ=0.03` (`-0.39%` PPL vs `NoSIGReg`, `2.48×` effective rank).
+> - **Pruned from BPE default (killed by `Exp 5` / `Exp 3 v3`):** `H-Net` 4× dynamic chunking on BPE (`+0.01%` vs `FixedStride4`, `+8.51%` worse than `NoChunk`), layer-0 hashed `Engram` at micro scale (`+1.85%` worse PPL), and `GAP` residual write targets in `uLaCET` (lost 3/3 seeds to raw `FullTarget`: `8.2%` vs `17.8%`).
+> - **Under v4 retest:** `FineWeb-Edu` generalization & world-head normalized `R²` (`Exp 6`), `KDA` vs `mHC` vs `K=2/4` looping on real text (`Exp 7`), and aux-loss-free synthetic `Exp 2` & `Exp 3`.
 
 ---
 
-## Quick Verification (Local CPU / Low-RAM Safe)
+## Fresh v4 Colab Notebook (Recommended)
+
+- **v4 Notebook (Direct Colab Import):** https://colab.research.google.com/github/C4BRA/UltraTerminum/blob/main/notebooks/01_continuum4_v4_colab_runner.ipynb
+- *Legacy v3 notebook preserved at `notebooks/00_continuum4_colab_runner.ipynb` for reproducibility.*
+
+### Recommended v4 Run Order (NVIDIA L4 GPU, 24 GB)
+
+**Run Gate 1 first (Cells 4 → 5 → 6, ~2.0–2.5 CU total) and evaluate before running Cells 7–10:**
+
+| Cell | Script | What It Tests | Key Gate / Decision |
+| :---: | :--- | :--- | :--- |
+| **4** | `experiments/exp0_speed_check.py` | **30s Speed & `grouped_mm` Audit (`B=32, T=512`)** | Verifies **`10/10` `grouped_mm`** on both baselines + FlashAttention `C4v4` |
+| **5** | `experiments/exp6_v4_fineweb_backbone_showdown.py` | **`FineWeb-Edu` Pruned Backbone & World-`R²` Showdown** (strictly non-overlapping single-pass) | Does `C4v4` stay `≤ +2%` PPL of `Transformer-MoE` & `KDA-MoE` on web text? Is `world_r2_h1 > 0.10`? Does `LaneSplit` preserve encoder rank? |
+| **6** | `experiments/exp7_v4_mhc_ablation_lm.py` | **`KDA`, `mHC` & Looped Depth (`K=1/2/4`) Attribution on `FineWeb-Edu`** | Isolates exact PPL & `tok/s` gain of `KDA`, 4-lane `mHC`, and `K=2/4` looping |
+| **7** | `experiments/exp2_testB_mhc_depth_buckets.py` | **Aux-Loss-Free Multi-Hop Reasoning (`B=256`)** | 1-seed fast screen (`42`); expand to `42,43,44` only if `Uniform-4` clears `> 50%` on 2–4 hop |
+| **8** | `experiments/exp3_testC_ulacet_long_context.py` | **Aux-Loss-Free Single-Query RULER (`B=64`)** | Includes `FullTarget-DeepWrite`; keep `uLaCET` only if `sq_x >= 40%` when `FullAttn >= 70%` |
+| **9** | `experiments/exp5_killtest_hnet_engram_ablation.py` | *(Optional)* **Raw UTF-8 Byte-Mode `H-Net` BPB (`--byte-mode`)** | Only remaining regime where `H-Net` has published backing |
+| **10** | `experiments/exp4_four_pillar_showdown.py` | **Final Integration Showdown (`--use-v4-defaults`)** | Run only with surviving components from Cells 5–8 |
+
+---
+
+## Local Verification (CPU / Low-RAM Safe)
 
 ```bash
 OMP_NUM_THREADS=2 C4_DEVICE=cpu .venv/bin/pytest -v
 ```
 
-Covers (19 tests, ~4.6s, <400 MB RSS on `c4_tiny`):
-- Epps-Pulley `SIGReg` + `Weak-SIGReg` isotropy, rank-8 subspace penalty, and low-rank collapse recovery
-- Multiplicative `Sinkhorn-Knopp` Birkhoff-Polytope norm bounds ($\|P\|_2 \le 1$) and exact equivalence to log-space
-- Overflow-free chunkwise WY `KDA` exact match to step-by-step recurrent `KDA` (4D fast path + checkpointed 5D fallback)
-- BF16 `autocast` forward/backward + diagnostics safety
-- 5-step `Muon` Newton-Schulz orthogonalization
-- Auxiliary-loss-free primal-dual MoE load balancing & exact stacked-weight equivalence
-- **Strict causality (zero future leakage)** across Phases 1–3, baselines, `fixed_stride` chunking, and `fast_deep_write`
-- Zero-sync verification (`<= 1` sync in `hnet` mode, `0` syncs in `fixed_stride` mode)
-- `mHC` Lane-1 split `SIGReg` + aligned `improvement_loss` gradients
-- Single-query confound-free `MultiChunkRulerGenerator` alignment and exact `bag_of_values_ceiling_pct` (`15.234%`)
-- Syntax check of all `experiments/*.py`
-
----
-
-## Colab Proxy Experimentation Workflow (v3 Suite)
-
-Direct Colab import URL:
-https://colab.research.google.com/github/C4BRA/UltraTerminum/blob/main/notebooks/00_continuum4_colab_runner.ipynb
-
-Recommended runtime: **NVIDIA L4 (24 GB, SM 8.9 native BF16)** for Experiments 0–5 (or **A100** for larger scaling).
-
-1. Select **Runtime → Change runtime type → L4 GPU**.
-2. Run Cells 1–3 once (GPU check + Drive mount, `git clone`/`pull`, `pip install` + `pytest -v`).
-3. Run experiments in the recommended kill-test order below and paste the printed `RESULT_SUMMARY.json` block back for logging and analysis.
-
-### Recommended Run Order & Hard Kill-Criteria
-
-| Order | Script | What It Tests | Hard Kill / Pivot Criterion |
-| :---: | :--- | :--- | :--- |
-| **1** | `experiments/exp0_speed_check.py` | **Speed Check (~30s):** Post-optimization L4 `tok/s`, VRAM, and `F.grouped_mm` activation (zero HF download) | Confirms `grouped_mm` active on SM $\ge 8.0$ and expected throughput gain |
-| **2** | `experiments/exp2_testB_mhc_depth_buckets.py` | **Kill-Tests B & D:** Multi-seed (`42,43,44`) 1–4 hop pointer chasing (`Loop1`, `Uniform-4`, `Random-Depth`, `Learned-MoR`, `GapBucketed-mHC`, `NoMHC`) | `GapBucketed-mHC` beats `Loop1` by $\ge +3.0$ pts, beats `Random-Depth`, and stays within $2.0$ pts of `Learned-MoR` |
-| **3** | `experiments/exp3_testC_ulacet_long_context.py` | **Kill-Test C (Confound-Free):** Multi-seed RULER recall with strict **single-query** eval (`in_bag_rate`), `FullAttn-UpperBound`, and `DeepWrite` | Best `uLaCET` arm achieves single-query cross-chunk accuracy $> 22.0\%$ (above $15.23\%$ bag-of-values ceiling) AND $\ge +5.0$ pts over `NoFastMem` |
-| **4** | `experiments/exp1_testA_manifold_vs_ce.py` | **Kill-Test A (v3 Sweep):** Single-pass `SIGReg` $\lambda \in \{0.01, 0.03, 0.08\}$ + `mHC` Lane-1 Split (`w=0.05`) vs. paired `NoSIGReg` & `Baseline-MoE` | Effective rank ratio $\ge 0.40$ AND `val_ppl` delta $\le +3.0\%$ vs. `C4-Phase1-NoSIGReg` |
-| **5** | `experiments/exp5_killtest_hnet_engram_ablation.py` | **Kill-Test E (Tier-0 Attribution):** `NoChunk-NoEngram` vs `NoChunk+Engram` vs `FixedStride4+Engram` vs `HNet4+Engram` (BPE or `--byte-mode` BPB) | Keep `Engram` if $\le -1.0\%$ PPL vs `NoEngram`; keep `H-Net` router if $\le -1.0\%$ PPL vs zero-sync `FixedStride4` |
-| **6** | `experiments/exp4_four_pillar_showdown.py` | **Full 4-Pillar Showdown:** Single-pass (25M buffer) Progressive Awakening (`P1→P2→P3`) vs. iso-active `Transformer-MoE` & `KDA-MoE` | Competitive PPL ($\le +3.0\%$ vs baseline) with `eff_rank_ratio >= 0.40`, healthy MoE CV, positive loop gain, and bounded fast state |
+**24 unit & regression tests (~4.5s, ~420 MB peak RSS on `c4_tiny`):**
+- Epps-Pulley `SIGReg` + `Weak-SIGReg` isotropy, capped `max_ep_samples` VRAM safety, rank-8 subspace penalty
+- Multiplicative `Sinkhorn-Knopp` Birkhoff bounds ($\|P\|_2 \le 1$) and zero-copy `IterAdaLN` slice equivalence
+- Chunkwise WY `KDA` exact match to recurrent `KDA` (4D fast path + checkpointed 5D fallback)
+- BF16 `autocast` forward/backward + diagnostics safety + `AuxLossFreeMoE` stacked-weight equivalence
+- Strict causality (zero future leakage) across Phases 1–3, baselines, `fixed_stride`, `none`, `codec_all_attn`, `fast_deep_write`
+- Zero-sync verification (`0` syncs in `none` & `fixed_stride` modes; `<= 1` in `hnet` mode)
+- Normalized `world_r2` calibration (`~1.0` exact, `~0.0` mean) & `LaneSplit` encoder rank diagnostics
+- Strictly non-overlapping single-pass `RealTextBatcher` window test
+- Odd `Engram` hash multipliers & single-query confound-free RULER generator (`15.234%` bag ceiling)
+- Syntax compilation check of all `experiments/*.py`

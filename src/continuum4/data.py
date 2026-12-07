@@ -29,6 +29,9 @@ class SyntheticStructuredTextBatcher:
         self.n_motifs = 32
         self.motifs = self.rng.integers(4, vocab_size - 4, size=(self.n_motifs, 6))
 
+    def reset_rng(self, seed: int) -> None:
+        self.rng = np.random.default_rng(seed)
+
     def next_batch(self, batch_size: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         seq = np.zeros((batch_size, self.seq_len + 1), dtype=np.int64)
         for b in range(batch_size):
@@ -102,12 +105,38 @@ class RealTextBatcher:
             raise RuntimeError(f"Loaded too few tokens ({total}) from {dataset_name}")
 
         self.data = np.concatenate(chunks)[:max_cached_tokens]
+        self._init_windows(seed)
+
+    def _init_windows(self, seed: int) -> None:
+        """Build shuffled non-overlapping seq_len-stride windows (0% repeat inside epoch 1!)."""
+        self._offsets = np.arange(self.seq_len + 1, dtype=np.int64)[None, :]
+        self._n_win = max((len(self.data) - 1) // self.seq_len, 1)
         self.rng = np.random.default_rng(seed)
+        self._order = self.rng.permutation(self._n_win)
+        self._cursor = 0
+        self.windows_consumed = 0
+
+    def reset_rng(self, seed: int) -> None:
+        """Reset permutation order deterministically so every arm sees identical disjoint spans."""
+        self._init_windows(seed)
 
     def next_batch(self, batch_size: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
-        max_start = len(self.data) - (self.seq_len + 1)
-        starts = self.rng.integers(0, max_start, size=batch_size)
-        batch = np.stack([self.data[s : s + self.seq_len + 1] for s in starts], axis=0)
+        idx_parts: List[np.ndarray] = []
+        need = batch_size
+        while need > 0:
+            avail = self._n_win - self._cursor
+            if avail <= 0:
+                self._order = self.rng.permutation(self._n_win)
+                self._cursor = 0
+                avail = self._n_win
+            take = min(need, avail)
+            idx_parts.append(self._order[self._cursor : self._cursor + take])
+            self._cursor += take
+            need -= take
+        win_ids = idx_parts[0] if len(idx_parts) == 1 else np.concatenate(idx_parts)
+        self.windows_consumed += int(win_ids.size)
+        starts = win_ids * self.seq_len
+        batch = self.data[starts[:, None] + self._offsets]
         t = torch.from_numpy(batch).to(device=device, dtype=torch.long)
         return t[:, :-1], t[:, 1:]
 
@@ -152,8 +181,9 @@ def make_text_batchers(
         val_b.seq_len = seq_len
         val_b.byte_mode = byte_mode
         val_b.data = full.data[split_idx:].copy()
-        val_b.rng = np.random.default_rng(seed + 777)
+        val_b._init_windows(seed + 777)
         full.data = full.data[:split_idx].copy()
+        full._init_windows(seed)
         return full, val_b
     raise ValueError(f"Unknown dataset: {dataset}")
 
@@ -337,20 +367,27 @@ class MultiChunkRulerGenerator:
         zones = np.zeros((batch_size, q_count), dtype=np.int64)
         seen_vals = np.zeros((batch_size, n), dtype=np.int64)
 
+        needle_zones = np.repeat(np.arange(4), self.needles_per_zone)
+        zone_slots = []
+        for z in range(4):
+            z_lo = z * chunk_len + 6
+            z_hi = (z + 1) * chunk_len - 10 if z < 3 else query_start - 8
+            zone_slots.append((z_lo, z_hi, np.linspace(z_lo, max(z_lo + 4, z_hi), self.needles_per_zone).astype(np.int64)))
+
+        all_vals = self.rng.integers(0, self.n_values, size=(batch_size, n))
+        all_jit = self.rng.integers(-3, 4, size=(batch_size, n))
+        seen_vals = self.TOK_VAL_START + all_vals
+
         for b in range(batch_size):
             keys = self.rng.choice(self.n_keys, size=n, replace=False)
-            vals = self.rng.integers(0, self.n_values, size=n)
-            seen_vals[b] = self.TOK_VAL_START + vals
-            needle_zones = np.repeat(np.arange(4), self.needles_per_zone)
+            vals = all_vals[b]
+            jit = all_jit[b]
 
             for z in range(4):
-                z_lo = z * chunk_len + 6
-                z_hi = (z + 1) * chunk_len - 10 if z < 3 else query_start - 8
-                slots = np.linspace(z_lo, max(z_lo + 4, z_hi), self.needles_per_zone).astype(np.int64)
+                z_lo, z_hi, slots = zone_slots[z]
                 for j in range(self.needles_per_zone):
                     idx = z * self.needles_per_zone + j
-                    p = int(slots[j] + self.rng.integers(-3, 4))
-                    p = max(z_lo - 2, min(z_hi + 2, p))
+                    p = max(z_lo - 2, min(z_hi + 2, int(slots[j] + jit[idx])))
                     x[b, p] = self.TOK_BIND
                     x[b, p + 1] = self.TOK_KEY_START + int(keys[idx])
                     x[b, p + 2] = self.TOK_VAL_START + int(vals[idx])

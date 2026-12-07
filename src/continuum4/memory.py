@@ -58,7 +58,7 @@ class EngramMemory(nn.Module):
 
         # Distinct large odd multipliers per head for collision-resistant multiplicative hashing
         primes_a = [2654435761, 2246822519, 3266489917, 668265263, 374761393, 1597334677]
-        primes_b = [1402946737, 1609587929, 965002924, 2870177450, 2971215073, 40503]
+        primes_b = [1402946737, 1609587929, 965002927, 2870177453, 2971215073, 198491317]
         primes_c = [1013904223, 1664525, 214013, 1103515245, 48271, 69621]
         self.register_buffer("ha", torch.tensor(primes_a[:n_heads], dtype=torch.long), persistent=False)
         self.register_buffer("hb", torch.tensor(primes_b[:n_heads], dtype=torch.long), persistent=False)

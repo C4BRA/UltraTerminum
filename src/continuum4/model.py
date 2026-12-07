@@ -243,7 +243,7 @@ class CoreMHCLayer(nn.Module):
         mixer: Optional[MHCStreamMixer],
         adaln: IterAdaLN,
         loop_idx: int,
-        active_mask: torch.Tensor,
+        active_mask: Optional[torch.Tensor],
         fn,
     ) -> torch.Tensor:
         if mixer is not None:
@@ -252,6 +252,8 @@ class CoreMHCLayer(nn.Module):
             x_norm, gate = adaln(x_in, loop_idx)
             delta = fn(x_norm)
             updated = mixer.write(lanes, delta, h_post, h_res, gate=gate)
+            if active_mask is None:
+                return updated
             # Inactive concepts preserve their exact prior lane state (zero drift!)
             return torch.where(active_mask.unsqueeze(-1).unsqueeze(-1), updated, lanes)
         else:
@@ -259,14 +261,16 @@ class CoreMHCLayer(nn.Module):
             x_norm, gate = adaln(x_in, loop_idx)
             delta = fn(x_norm) * gate
             updated = (x_in + delta).unsqueeze(-2)
+            if active_mask is None:
+                return updated
             return torch.where(active_mask.unsqueeze(-1).unsqueeze(-1), updated, lanes)
 
     def forward(
         self,
         lanes: torch.Tensor,
         loop_idx: int,
-        valid_mask: torch.Tensor,
-        active_mask: torch.Tensor,
+        valid_mask: Optional[torch.Tensor],
+        active_mask: Optional[torch.Tensor],
         shared_kv: Optional[Tuple[torch.Tensor, torch.Tensor]],
         fast_pool: Optional[ULaCETMemoryPool],
         fast_state: Optional[ULaCETState],
@@ -370,7 +374,19 @@ class C4Output:
     ratio_loss: Optional[torch.Tensor] = None
     fast_state: Optional[ULaCETState] = None
     concepts_for_diag: Optional[torch.Tensor] = None
+    aux_concepts_for_diag: Optional[torch.Tensor] = None  # Raw concepts when sigreg_on_world_lane=True
     metrics: Dict[str, float] = field(default_factory=dict)
+
+
+def _sample_diag_rows(t: torch.Tensor, mask: Optional[torch.Tensor], max_rows: int = 512) -> torch.Tensor:
+    """Compact strided subsample for pooled eval diagnostics (avoids 256MB D2H copies on unchunked B=32)."""
+    flat = t.detach().reshape(-1, t.shape[-1])
+    if mask is not None:
+        flat = flat[mask.bool().reshape(-1)]
+    if flat.shape[0] > max_rows:
+        stride = max(flat.shape[0] // max_rows, 1)
+        flat = flat[::stride][:max_rows]
+    return flat.cpu()
 
 
 class Continuum4Model(nn.Module):
@@ -401,7 +417,7 @@ class Continuum4Model(nn.Module):
                 PeripheralBlock(
                     d_tok=cfg.d_tok,
                     n_heads=cfg.codec_n_heads,
-                    use_swa=(i == cfg.n_codec_enc_layers - 1 and cfg.n_codec_enc_layers >= 2),
+                    use_swa=(cfg.codec_all_attn or (i == cfg.n_codec_enc_layers - 1 and cfg.n_codec_enc_layers >= 2)),
                     swa_window=cfg.codec_swa_window,
                     kda_chunk_size=cfg.kda_chunk_size,
                     max_len=cfg.max_seq_len,
@@ -477,7 +493,7 @@ class Continuum4Model(nn.Module):
                 PeripheralBlock(
                     d_tok=cfg.d_tok,
                     n_heads=cfg.codec_n_heads,
-                    use_swa=(i == 0 and cfg.n_codec_dec_layers >= 2),
+                    use_swa=(cfg.codec_all_attn or (i == 0 and cfg.n_codec_dec_layers >= 2)),
                     swa_window=cfg.codec_swa_window,
                     kda_chunk_size=cfg.kda_chunk_size,
                     max_len=cfg.max_seq_len,
@@ -513,6 +529,43 @@ class Continuum4Model(nn.Module):
             weight_sum += w
         return total / max(weight_sum, 1.0)
 
+    @torch.no_grad()
+    def _compute_world_r2(
+        self,
+        preds: List[torch.Tensor],
+        targets: torch.Tensor,
+        concept_mask: Optional[torch.Tensor],
+    ) -> Dict[str, float]:
+        """Compute normalized variance explained R^2 = 1 - MSE / Var(target) per horizon (eval only)."""
+        if not preds:
+            return {}
+        m = targets.shape[1]
+        r2s: List[float] = []
+        out: Dict[str, float] = {}
+        for delta, pred in zip(self.cfg.world_horizons, preds):
+            if m <= delta:
+                continue
+            p_s = pred[:, :-delta, :].detach().float()
+            t_s = targets[:, delta:, :].detach().float()
+            if concept_mask is not None:
+                valid = (concept_mask[:, :-delta] & concept_mask[:, delta:]).bool()
+                p_v = p_s[valid]
+                t_v = t_s[valid]
+            else:
+                p_v = p_s.reshape(-1, p_s.shape[-1])
+                t_v = t_s.reshape(-1, t_s.shape[-1])
+            if t_v.shape[0] < 4:
+                continue
+            mse = (p_v - t_v).square().mean()
+            var = (t_v - t_v.mean(dim=0, keepdim=True)).square().mean().clamp_min(1e-8)
+            r2 = float((1.0 - mse / var).item())
+            if delta == self.cfg.world_horizons[0]:
+                out[f"world_r2_h{delta}"] = r2
+            r2s.append(r2)
+        if r2s:
+            out["world_r2_mean"] = sum(r2s) / len(r2s)
+        return out
+
     def _run_core_chunk(
         self,
         concepts: torch.Tensor,
@@ -521,11 +574,13 @@ class Continuum4Model(nn.Module):
         fast_state: Optional[ULaCETState],
         n_loops: int,
         unbounded_threshold: Optional[float] = None,
+        all_valid: bool = False,
     ) -> Tuple[torch.Tensor, List[torch.Tensor], List[torch.Tensor], torch.Tensor, torch.Tensor]:
         """Run 4-Lane mHC Looped Cognitive Core over a concept chunk (B, M, D).
 
-        Returns:
-            (refined, final_world_preds, step1_preds_per_loop, z_world_final, z_mem_final)
+        When `all_valid=True` (chunking_mode in {'none', 'fixed_stride'}), omits `key_valid_mask`
+        so PyTorch SDPA activates FlashAttention-2 `is_causal=True` instead of materializing a
+        dense (B, 1, T, T) boolean mask.
         """
         b, m, d = concepts.shape
         lanes = self.lane_init_proj(concepts).view(b, m, self.n_lanes, d)
@@ -540,6 +595,8 @@ class Continuum4Model(nn.Module):
         loop_world_preds: List[List[torch.Tensor]] = []
         world_lane_idx = 1 if self.n_lanes >= 2 else 0
         mem_lane_idx = 2 if self.n_lanes >= 3 else 0
+        run_world_head = self.cfg.use_world_model
+        kv_valid_arg = None if all_valid else concept_mask
 
         for k in range(n_loops):
             if k > 0:
@@ -556,18 +613,24 @@ class Continuum4Model(nn.Module):
                 # TRM-style selective detach: detach ONLY concepts entering loop k so every
                 # concept backpropagates cleanly through its OWN final active refinement loop.
                 if self.cfg.trm_detached_loops and self.training:
-                    lanes = torch.where(active_mask.unsqueeze(-1).unsqueeze(-1), lanes.detach(), lanes)
+                    if all_valid and self.cfg.depth_routing_mode == "uniform":
+                        lanes = lanes.detach()
+                    else:
+                        lanes = torch.where(active_mask.unsqueeze(-1).unsqueeze(-1), lanes.detach(), lanes)
                     shared_kvs = [
                         (kv[0].detach(), kv[1].detach()) if kv is not None else None for kv in shared_kvs
                     ]
+
+            is_full_active = all_valid and (k == 0 or self.cfg.depth_routing_mode == "uniform")
+            layer_active_arg = None if is_full_active else active_mask
 
             prev_lanes = lanes
             for layer_idx, layer in enumerate(self.core_layers):
                 lanes, kv = layer(
                     lanes=lanes,
                     loop_idx=k,
-                    valid_mask=concept_mask,
-                    active_mask=active_mask,
+                    valid_mask=kv_valid_arg,
+                    active_mask=layer_active_arg,
                     shared_kv=shared_kvs[layer_idx],
                     fast_pool=fast_pool,
                     fast_state=fast_state,
@@ -576,17 +639,19 @@ class Continuum4Model(nn.Module):
                     shared_kvs[layer_idx] = kv
 
             # Strictly causal per-concept relative state delta (prevents Loop 0 threshold inversion!)
-            prev_norm = prev_lanes.detach().float().norm(dim=(-2, -1)).clamp_min(1e-4)
-            state_delta = (lanes - prev_lanes).detach().float().norm(dim=(-2, -1)) / prev_norm
+            if k + 1 < n_loops:
+                prev_norm = prev_lanes.detach().float().norm(dim=(-2, -1)).clamp_min(1e-4)
+                state_delta = (lanes - prev_lanes).detach().float().norm(dim=(-2, -1)) / prev_norm
 
-            z_world = lanes[:, :, world_lane_idx, :]
-            loop_world_preds.append(self.world_head(z_world))
+            if run_world_head:
+                z_world = lanes[:, :, world_lane_idx, :]
+                loop_world_preds.append(self.world_head(z_world))
 
         refined = self.core_out_norm(self.lane_readout(lanes.reshape(b, m, self.n_lanes * d)))
         z_world_final = lanes[:, :, world_lane_idx, :]
         z_mem_final = lanes[:, :, mem_lane_idx, :]
-        final_preds = loop_world_preds[-1]
-        step1_preds_per_loop = [lp[0] for lp in loop_world_preds]
+        final_preds = loop_world_preds[-1] if loop_world_preds else []
+        step1_preds_per_loop = [lp[0] for lp in loop_world_preds] if loop_world_preds else []
         return refined, final_preds, step1_preds_per_loop, z_world_final, z_mem_final
 
     def forward(
@@ -639,6 +704,7 @@ class Continuum4Model(nn.Module):
         # ------------------------------------------------------------------
         n_loops = self.cfg.active_loops_for_phase()
         use_ulacet = self.cfg.ulacet_enabled_for_phase() and (self.fast_pool is not None)
+        all_valid = self.chunker.mode != "hnet"
 
         if use_ulacet or self.cfg.chunk_core_always:
             if use_ulacet and fast_state is None:
@@ -665,6 +731,7 @@ class Continuum4Model(nn.Module):
                     fast_state if use_ulacet else None,
                     n_loops,
                     unbounded_threshold=unbounded_threshold,
+                    all_valid=all_valid,
                 )
                 refined_chunks.append(ref_sub)
                 z_world_chunks.append(zw_sub)
@@ -673,33 +740,33 @@ class Continuum4Model(nn.Module):
                 for li, p_l in enumerate(step1_sub):
                     loop_step1_chunks[li].append(p_l)
 
-                # 2. Chunk-boundary Muon-orthogonalized Elastic update on Predictive Gap e_t!
+                # 2. Chunk-boundary Muon-orthogonalized Elastic update!
                 if use_ulacet:
                     # Deep cross-depth uTTT write (arXiv:2610.05484): blend deep Lane 2 state into keys/values
                     if self.cfg.fast_deep_write:
                         write_keys = c_sub + 0.5 * zm_sub
-                        write_targets = (e_sub + 0.5 * (zm_sub - c_hat_slow[:, start:end, :])) if self.cfg.fast_write_surprise_only else zm_sub
+                        write_targets = (e_sub + 0.5 * (zm_sub - c_hat_slow[:, start:end, :])) if self.cfg.fast_write_surprise_only else (c_sub + 0.5 * zm_sub)
                     else:
                         write_keys = c_sub
                         write_targets = e_sub if self.cfg.fast_write_surprise_only else c_sub
-                    s_gate = 2.0 * torch.sigmoid((s_sub - 0.75) * 2.0)
+                    s_gate = 2.0 * torch.sigmoid((s_sub - 0.75) * 2.0) if self.cfg.fast_write_surprise_only else torch.ones_like(s_sub)
                     fast_state, ulacet_diag = self.fast_pool.update_chunk(
                         keys_x=write_keys,
                         gap_targets=write_targets,
                         surprise_weights=s_gate,
                         state=fast_state,
-                        valid_mask=m_sub,
+                        valid_mask=None if all_valid else m_sub,
                         return_diagnostics=return_diagnostics,
                     )
 
             refined_concepts = torch.cat(refined_chunks, dim=1)
             z_world_all = torch.cat(z_world_chunks, dim=1)
-            world_preds = [torch.cat(pc, dim=1) for pc in pred_chunks]
-            step1_per_loop = [torch.cat(lc, dim=1) for lc in loop_step1_chunks]
+            world_preds = [torch.cat(pc, dim=1) for pc in pred_chunks] if self.cfg.use_world_model else []
+            step1_per_loop = [torch.cat(lc, dim=1) for lc in loop_step1_chunks] if self.cfg.use_world_model else []
         else:
             ulacet_diag = {}
             refined_concepts, world_preds, step1_per_loop, z_world_all, _ = self._run_core_chunk(
-                concepts, c_mask, surprise, None, n_loops, unbounded_threshold=unbounded_threshold
+                concepts, c_mask, surprise, None, n_loops, unbounded_threshold=unbounded_threshold, all_valid=all_valid
             )
 
         # ------------------------------------------------------------------
@@ -743,9 +810,11 @@ class Continuum4Model(nn.Module):
 
         # Pillar 3: Collapse-Free SIGReg + Multi-Horizon World Prediction
         # When sigreg_on_world_lane=True (mHC Lane-Split!), anchor Lane 1 (z_world) without over-whitening Lane 0/c_t!
+        # Pass mask=None when all_valid to skip CUDA's hidden bool-index nonzero host sync!
         manifold_tensor = z_world_all if self.cfg.sigreg_on_world_lane else concepts
+        sig_mask = None if all_valid else c_mask
         sigreg_loss = (
-            self.sigreg(manifold_tensor, mask=c_mask) if self.cfg.use_sigreg else ce_loss.new_zeros(())
+            self.sigreg(manifold_tensor, mask=sig_mask) if self.cfg.use_sigreg else ce_loss.new_zeros(())
         )
         world_loss = (
             self._compute_world_loss(world_preds, manifold_tensor, c_mask) + 0.5 * slow_prior_loss
@@ -780,19 +849,36 @@ class Continuum4Model(nn.Module):
         )
 
         concepts_for_diag = None
-        if return_diagnostics:
-            metrics.update(compute_collapse_diagnostics(manifold_tensor, mask=c_mask))
-            concepts_for_diag = manifold_tensor.detach()[c_mask.bool()].cpu()
+        aux_concepts_for_diag = None
+        if return_diagnostics or return_concepts_only:
+            if self.cfg.use_world_model and world_preds:
+                metrics.update(self._compute_world_r2(world_preds, manifold_tensor, sig_mask))
+                if m_total > 1:
+                    with torch.no_grad():
+                        c_tgt = concepts[:, 1:, :].detach().float()
+                        c_prd = c_hat_slow[:, 1:, :].detach().float()
+                        if not all_valid:
+                            vm = c_mask[:, 1:].bool()
+                            c_tgt, c_prd = c_tgt[vm], c_prd[vm]
+                        else:
+                            c_tgt = c_tgt.reshape(-1, c_tgt.shape[-1])
+                            c_prd = c_prd.reshape(-1, c_prd.shape[-1])
+                        if c_tgt.shape[0] >= 4:
+                            sp_var = (c_tgt - c_tgt.mean(dim=0, keepdim=True)).square().mean().clamp_min(1e-8)
+                            metrics["slow_prior_r2"] = float((1.0 - (c_prd - c_tgt).square().mean() / sp_var).item())
+            concepts_for_diag = _sample_diag_rows(manifold_tensor, sig_mask, max_rows=512)
+            if self.cfg.sigreg_on_world_lane:
+                aux_concepts_for_diag = _sample_diag_rows(concepts, sig_mask, max_rows=512)
             if fast_state is not None:
                 metrics["fast_state_mb_per_seq"] = fast_state.bytes_per_sequence() / (1024.0 * 1024.0)
+
+        if return_diagnostics:
+            metrics.update(compute_collapse_diagnostics(manifold_tensor, mask=sig_mask))
         elif return_concepts_only:
             metrics["compression_ratio"] = float(packet.compression_ratio.item())
             metrics["mean_surprise"] = float(
                 ((surprise * c_mask.float()).sum() / c_mask.float().sum().clamp_min(1.0)).item()
             )
-            concepts_for_diag = manifold_tensor.detach()[c_mask.bool()].cpu()
-            if fast_state is not None:
-                metrics["fast_state_mb_per_seq"] = fast_state.bytes_per_sequence() / (1024.0 * 1024.0)
 
         return C4Output(
             logits=logits,
@@ -804,6 +890,7 @@ class Continuum4Model(nn.Module):
             ratio_loss=ratio_loss,
             fast_state=fast_state,
             concepts_for_diag=concepts_for_diag,
+            aux_concepts_for_diag=aux_concepts_for_diag,
             metrics=metrics,
         )
 

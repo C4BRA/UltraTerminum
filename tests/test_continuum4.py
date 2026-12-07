@@ -435,6 +435,157 @@ def test_experiment_scripts_compile_cleanly():
 
     exp_dir = Path(__file__).resolve().parents[1] / "experiments"
     scripts = sorted(exp_dir.glob("*.py"))
-    assert len(scripts) >= 7
+    assert len(scripts) >= 9
     for s in scripts:
         py_compile.compile(str(s), doraise=True)
+
+
+def test_v4_unchunked_all_valid_fast_path_and_sigreg_cap():
+    """Verify chunking_mode='none' FlashAttention path has 0 host syncs, strict causality, and capped EP."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class SyncTracker(TorchDispatchMode):
+        def __init__(self):
+            self.syncs = []
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            n = str(func)
+            if "_local_scalar_dense" in n or "nonzero" in n:
+                self.syncs.append(n)
+            return func(*args, **(kwargs or {}))
+
+    torch.manual_seed(201)
+    for codec_all_attn, use_mhc in [(False, True), (True, False)]:
+        cfg = c4_tiny(
+            phase=2, max_loops=2, max_seq_len=64,
+            use_engram=False, use_dynamic_chunking=False, chunking_mode="none",
+            codec_all_attn=codec_all_attn, use_mhc=use_mhc,
+            depth_routing_mode="uniform", use_sigreg=True, use_world_model=True,
+        )
+        m = Continuum4Model(cfg).eval()
+        x1 = torch.randint(1, cfg.vocab_size, (2, 40))
+        x2 = x1.clone()
+        x2[:, 21:] = torch.randint(1, cfg.vocab_size, (2, 19))
+        with torch.no_grad():
+            assert (m(x1).logits[:, :21] - m(x2).logits[:, :21]).abs().max().item() < 1e-4
+
+        m.train()
+        y = torch.randint(1, cfg.vocab_size, (2, 40))
+        with SyncTracker() as st:
+            out = m(x1, targets=y, return_diagnostics=False, need_logits=False)
+        assert len(st.syncs) == 0, f"Unexpected sync in unchunked fast path: {st.syncs}"
+        out.loss.backward()
+        assert torch.isfinite(m.tok_emb.weight.grad).all()
+
+    # Capped Epps-Pulley matches exact scale on N > max_ep_samples with finite grads
+    sr = SIGRegLoss(num_slices=64, num_knots=16, max_ep_samples=128)
+    z = torch.randn(512, 32, requires_grad=True)
+    loss = sr(z)
+    assert torch.isfinite(loss) and loss.item() < 0.25
+    loss.backward()
+    assert torch.isfinite(z.grad).all()
+
+
+def test_v4_world_r2_calibration_and_lanesplit_aux_concepts():
+    """Verify normalized world R^2 yields ~1 for exact, ~0 for mean pred, and LaneSplit returns aux concepts."""
+    torch.manual_seed(202)
+    cfg = c4_tiny(
+        phase=1, max_seq_len=48, chunking_mode="none", use_dynamic_chunking=False,
+        sigreg_on_world_lane=True, use_sigreg=True, use_world_model=True,
+    )
+    m = Continuum4Model(cfg).eval()
+    target = torch.randn(4, 20, cfg.d_model)
+    exact_preds = [
+        torch.cat([target[:, d:, :], torch.zeros(4, d, cfg.d_model)], dim=1)
+        for d in cfg.world_horizons
+    ]
+    r2_exact = m._compute_world_r2(exact_preds, target, None)
+    assert r2_exact["world_r2_h1"] > 0.999 and r2_exact["world_r2_mean"] > 0.999
+
+    mean_preds = [target.mean(dim=(0, 1), keepdim=True).expand_as(target) for _ in cfg.world_horizons]
+    r2_mean = m._compute_world_r2(mean_preds, target, None)
+    assert abs(r2_mean["world_r2_h1"]) < 0.05
+
+    x = torch.randint(1, cfg.vocab_size, (2, 32))
+    y = torch.randint(1, cfg.vocab_size, (2, 32))
+    with torch.no_grad():
+        out = m(x, targets=y, return_concepts_only=True, need_logits=False)
+    assert out.concepts_for_diag is not None and out.aux_concepts_for_diag is not None
+    assert "world_r2_h1" in out.metrics and "slow_prior_r2" in out.metrics
+
+
+def test_v4_non_overlapping_single_pass_batcher():
+    """Verify RealTextBatcher yields strictly disjoint windows inside epoch 1 and resets deterministically."""
+    import numpy as np
+    from continuum4.data import RealTextBatcher
+
+    rb = object.__new__(RealTextBatcher)
+    rb.seq_len = 16
+    rb.byte_mode = False
+    rb.data = np.arange(500, dtype=np.int32)  # (500 - 1) // 16 = 31 disjoint windows
+    rb._init_windows(seed=42)
+    assert rb._n_win == 31
+
+    seen_starts = []
+    for _ in range(7):
+        xb, yb = rb.next_batch(4, torch.device("cpu"))
+        assert xb.shape == (4, 16) and (yb == xb + 1).all()
+        seen_starts.extend(xb[:, 0].tolist())
+    assert len(seen_starts) == 28 and len(set(seen_starts)) == 28  # 0% overlap!
+
+    # Wrap cleanly past epoch 1 without OOB
+    xb_wrap, yb_wrap = rb.next_batch(6, torch.device("cpu"))
+    assert xb_wrap.shape == (6, 16) and (yb_wrap == xb_wrap + 1).all()
+
+    # Deterministic reset reproduces exact first batch
+    rb.reset_rng(42)
+    xb0, _ = rb.next_batch(4, torch.device("cpu"))
+    assert xb0[:, 0].tolist() == seen_starts[:4]
+
+
+def test_v4_engram_odd_primes_and_iteradaln_slice():
+    """Verify Engram hash multipliers are all odd and IterAdaLN row-slice matches Embedding."""
+    from continuum4.memory import EngramMemory
+    from continuum4.mhc import IterAdaLN
+
+    eng = EngramMemory(d_tok=32, table_size=64, d_emb=8, n_heads=6)
+    assert ((eng.ha % 2) == 1).all()
+    assert ((eng.hb % 2) == 1).all()
+    assert ((eng.hc % 2) == 1).all()
+
+    adaln = IterAdaLN(d_model=16, max_loops=4)
+    torch.nn.init.normal_(adaln.proj.weight, std=0.1)
+    x = torch.randn(2, 5, 16)
+    h1, g1 = adaln(x, loop_idx=2)
+    cond_ref = adaln.proj(adaln.loop_emb(torch.tensor(2, dtype=torch.long)))
+    s, sh, gr = cond_ref.chunk(3, dim=-1)
+    h_ref = adaln.norm(x) * (1.0 + s) + sh
+    assert torch.allclose(h1, h_ref, atol=1e-6) and torch.allclose(g1, gr, atol=1e-6)
+    (h1.sum() + g1.sum()).backward()
+    assert adaln.loop_emb.weight.grad[2].abs().sum().item() > 0.0
+    assert adaln.loop_emb.weight.grad[0].abs().sum().item() == 0.0
+
+
+def test_v4_preset_defaults_and_full_target_deep_write():
+    """Check c4_micro_v4 defaults (config only, zero RAM) and FullTarget-DeepWrite + CE-only skip."""
+    from continuum4.config import c4_micro_v4
+
+    v4 = c4_micro_v4()
+    assert not v4.use_engram and v4.chunking_mode == "none" and not v4.use_dynamic_chunking
+    assert v4.sigreg_loss_weight == 0.03 and v4.fast_write_surprise_only is False
+
+    torch.manual_seed(205)
+    cfg = c4_tiny(
+        phase=3, max_seq_len=48, fast_chunk_concepts=12,
+        use_engram=False, use_dynamic_chunking=False, chunking_mode="none",
+        use_sigreg=False, use_world_model=False,
+        fast_write_surprise_only=False, fast_deep_write=True,
+    )
+    m = Continuum4Model(cfg).train()
+    x = torch.randint(1, cfg.vocab_size, (2, 36))
+    y = torch.randint(1, cfg.vocab_size, (2, 36))
+    out = m(x, targets=y, return_diagnostics=False, need_logits=False)
+    assert torch.isfinite(out.loss)
+    out.loss.backward()
+    assert m.fast_pool is not None and m.fast_pool.w_up_0.grad.abs().sum().item() > 0.0
+    # world_head was skipped because use_world_model=False -> zero grad (None)
+    assert m.world_head.heads[0][0].weight.grad is None

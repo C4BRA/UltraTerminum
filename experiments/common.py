@@ -153,6 +153,8 @@ def train_language_model(
             )
             rec = {
                 "step": step + 1,
+                "tokens_seen": total_tokens,
+                "elapsed_sec": round(train_elapsed, 2),
                 "train_ce": round(float(accum_ce.item()), 4),
                 "val_ce": round(val_metrics["val_ce"], 4),
                 "val_ppl": round(val_metrics["val_ppl"], 3),
@@ -170,10 +172,11 @@ def train_language_model(
                 rec["world_loss"] = round(float(last_out.world_loss.item()), 5)
             history.append(rec)
             print(
-                f"[{label}] step {step+1}/{steps} | train_ce={rec['train_ce']:.3f} "
+                f"[{label}] step {step+1}/{steps} ({train_elapsed:.0f}s) | train_ce={rec['train_ce']:.3f} "
                 f"val_ce={rec['val_ce']:.3f} val_ppl={rec['val_ppl']:.2f} "
                 f"tok/s={rec['tok_per_sec']:.0f}"
                 + (f" eff_rank={rec.get('effective_rank_ratio', 0):.3f}" if "effective_rank_ratio" in rec else "")
+                + (f" r2={rec.get('world_r2_h1', 0):.3f}" if "world_r2_h1" in rec else "")
                 + (f" cv={rec.get('moe_load_cv', 0):.3f}" if "moe_load_cv" in rec else "")
             )
             raw_model.train()
@@ -213,6 +216,7 @@ def evaluate_lm(
     extra_sums: Dict[str, float] = {}
     extra_counts: Dict[str, int] = {}
     pooled_concepts = []
+    pooled_aux_concepts = []
 
     for i in range(n_batches):
         x, y = val_batcher.next_batch(batch_size, device)
@@ -226,6 +230,8 @@ def evaluate_lm(
         total_ce += float(out.ce_loss.item())
         if out.concepts_for_diag is not None and len(pooled_concepts) < 16:
             pooled_concepts.append(out.concepts_for_diag)
+        if getattr(out, "aux_concepts_for_diag", None) is not None and len(pooled_aux_concepts) < 16:
+            pooled_aux_concepts.append(out.aux_concepts_for_diag)
         for k, v in out.metrics.items():
             if isinstance(v, (int, float)) and k not in (
                 "effective_rank",
@@ -249,14 +255,20 @@ def evaluate_lm(
     if pooled_concepts:
         all_c = torch.cat(pooled_concepts, dim=0)
         res.update(compute_collapse_diagnostics(all_c))
+    if pooled_aux_concepts:
+        aux_diag = compute_collapse_diagnostics(torch.cat(pooled_aux_concepts, dim=0))
+        res["concepts_eff_rank_ratio"] = aux_diag["effective_rank_ratio"]
+        res["concepts_off_diag_cov_rms"] = aux_diag["off_diag_cov_rms"]
     return res
 
 
 def reset_batcher_rng(batcher: Any, seed: int) -> None:
-    """Reset a batcher's numpy RNG so every arm sees identical paired batches."""
+    """Reset a batcher's numpy RNG (and disjoint window permutation if supported)."""
     import numpy as np
 
-    if hasattr(batcher, "rng"):
+    if hasattr(batcher, "reset_rng"):
+        batcher.reset_rng(seed)
+    elif hasattr(batcher, "rng"):
         batcher.rng = np.random.default_rng(seed)
 
 

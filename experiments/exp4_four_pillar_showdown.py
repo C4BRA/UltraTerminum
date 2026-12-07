@@ -1,20 +1,11 @@
-"""Experiment 4 v3: Full Four-Pillar Viability Showdown (Single-Pass Progressive Awakening).
+"""Experiment 4 v4: Final Integration Showdown (Pruned C4v4 vs. Transformer-MoE & KDA-MoE).
 
-Trains three iso-active-parameter models on a single-pass real-text token buffer
-(`cached_train_tokens >= steps * batch_size * grad_accum * seq_len`) with paired RNG batch order:
-    1. Baseline-Transformer-MoE (Pillar 4 only)
-    2. Baseline-KDA-MoE (2-pillar industrial hybrid: 3:1 KDA + Attention + MoE)
-    3. Continuum-4-Full (Progressive Awakening Phase 1 -> 2 -> 3 with tuned v3 defaults)
-
-v3 Additions:
-    - Single-pass 25M-token default buffer (prevents the Round-2 3.3-epoch overfitting gap).
-    - Exposed `--sigreg-weight` (default 0.03), `--world-weight` (default 0.15),
-      `--lane-split`, `--deep-write`, and `--chunking-mode {hnet,fixed_stride,none}`.
-    - Optional `--compile` wired into BOTH baselines AND `Continuum-4-Full`.
-    - Structured final diagnostic pass logging loop MSEs, monotonic gain, and depth thresholds.
+Supports both legacy v3 flags and the pruned v4 defaults (`--use-v4-defaults` -> drops H-Net &
+layer-0 Engram, uses calibrated `SIGReg w=0.03`, raw `FullTarget` fast-weight writes, strictly
+non-overlapping single-pass 25M token buffer, and `10/10` `grouped_mm` on both baselines).
 
 Usage on Colab L4:
-    python experiments/exp4_four_pillar_showdown.py --dataset tinystories --steps 1200 --batch-size 16 --grad-accum 2
+    python experiments/exp4_four_pillar_showdown.py --dataset fineweb_edu --use-v4-defaults --steps 1200 --batch-size 32 --grad-accum 1
 """
 
 from __future__ import annotations
@@ -45,6 +36,7 @@ from continuum4.config import baseline_micro, c4_micro, c4_tiny
 from continuum4.data import make_text_batchers
 from continuum4.diagnostics import count_parameters
 from continuum4.model import BaselineMoEModel, Continuum4Model
+from continuum4.routing import AuxLossFreeMoE
 
 
 @torch.no_grad()
@@ -54,7 +46,6 @@ def _collect_loop_diagnostics(
     batch_size: int,
     device: torch.device,
 ) -> Dict[str, float]:
-    """Run 2 diagnostic eval batches to capture loop0..K-1 world MSE & monotonic gain."""
     model.eval()
     amp_dtype = get_autocast_dtype(device)
     sums: Dict[str, float] = {}
@@ -81,10 +72,11 @@ def train_c4_progressive_awakening(
     grad_accum: int,
     lr: float,
     eval_batches: int,
+    max_phase: int,
     device: torch.device,
     compile_model: bool = False,
 ) -> Dict[str, Any]:
-    """Run the 3-phase Progressive Awakening curriculum (40% P1 -> 30% P2 -> 30% P3)."""
+    """Run Progressive Awakening up to `max_phase` (1, 2, or 3)."""
     enable_fast_cuda_math(device)
     amp_dtype = get_autocast_dtype(device)
     raw_model = model.to(device)
@@ -100,8 +92,8 @@ def train_c4_progressive_awakening(
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
-    p1_end = int(total_steps * 0.40)
-    p2_end = int(total_steps * 0.70)
+    p1_end = int(total_steps * 0.40) if max_phase >= 2 else total_steps
+    p2_end = int(total_steps * 0.70) if max_phase >= 3 else total_steps
     warmup = max(20, total_steps // 12)
     eval_every = max(total_steps // 6, 1)
 
@@ -155,6 +147,8 @@ def train_c4_progressive_awakening(
             loop_diag = _collect_loop_diagnostics(raw_model, val_batcher, batch_size=batch_size, device=device) if step == total_steps - 1 else {}
             rec = {
                 "step": step + 1,
+                "tokens_seen": total_tokens,
+                "elapsed_sec": round(train_elapsed, 2),
                 "phase": raw_model.cfg.phase,
                 "train_ce": round(float(accum_ce.item()), 4),
                 "val_ce": round(val_m["val_ce"], 4),
@@ -166,20 +160,24 @@ def train_c4_progressive_awakening(
             }
             history.append(rec)
             print(
-                f"[Continuum-4-Full | P{raw_model.cfg.phase}] step {step+1}/{total_steps} | "
-                f"train_ce={rec['train_ce']:.3f} val_ce={rec['val_ce']:.3f} val_ppl={rec['val_ppl']:.2f} | "
-                f"tok/s={rec['tok_per_sec']:.0f} | eff_rank={rec.get('effective_rank_ratio', 0):.3f} | "
+                f"[Continuum-4-Full | P{raw_model.cfg.phase}] step {step+1}/{total_steps} ({train_elapsed:.0f}s) | "
+                f"val_ppl={rec['val_ppl']:.2f} | tok/s={rec['tok_per_sec']:.0f} | "
+                f"eff_rank={rec.get('effective_rank_ratio', 0):.3f} | "
+                f"r2={rec.get('world_r2_h1', 0):.3f} | "
                 f"moe_cv={rec.get('moe_load_cv', 0):.3f} | state={rec.get('fast_state_mb_per_seq', 0):.2f}MB"
             )
             raw_model.train()
             t_seg = time.perf_counter()
 
+    moes = [m for m in raw_model.modules() if isinstance(m, AuxLossFreeMoE)]
+    g_ok = sum(1 for m in moes if m._grouped_mm_ok is True)
     peak_mem_mb = (
         torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0) if device.type == "cuda" else 0.0
     )
     return {
         "label": "Continuum-4-Full",
         "params": count_parameters(raw_model),
+        "grouped_mm_layers": f"{g_ok}/{len(moes)}",
         "steps": total_steps,
         "total_tokens": total_tokens,
         "elapsed_sec": round(train_elapsed, 2),
@@ -191,55 +189,77 @@ def train_c4_progressive_awakening(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Experiment 4 v3: Full 4-Pillar Viability Showdown")
+    parser = argparse.ArgumentParser(description="Experiment 4 v4: Final Integration Showdown")
     parser.add_argument("--preset", choices=["tiny", "micro"], default="micro")
-    parser.add_argument("--dataset", choices=["synthetic", "tinystories", "fineweb_edu"], default="tinystories")
+    parser.add_argument("--dataset", choices=["synthetic", "tinystories", "fineweb_edu"], default="fineweb_edu")
     parser.add_argument("--steps", type=int, default=1200)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--eval-batches", type=int, default=16)
-    parser.add_argument("--train-tokens", type=int, default=25_000_000, help="Min cached train tokens (auto-raised for single-pass)")
+    parser.add_argument("--train-tokens", type=int, default=25_000_000)
+    parser.add_argument("--use-v4-defaults", action="store_true", help="Apply Exp-5/Exp-3 pruned defaults (NoEngram, NoChunk, FullTarget, SIGReg=0.03)")
+    parser.add_argument("--no-engram", action="store_true")
+    parser.add_argument("--no-mhc", action="store_true")
+    parser.add_argument("--max-phase", type=int, choices=[1, 2, 3], default=3)
+    parser.add_argument("--max-loops", type=int, default=4)
+    parser.add_argument("--fast-chunk-concepts", type=int, default=128)
+    parser.add_argument("--full-target-write", action="store_true", help="Write raw c_t instead of GAP residual e_t")
     parser.add_argument("--sigreg-weight", type=float, default=0.03)
     parser.add_argument("--world-weight", type=float, default=0.15)
-    parser.add_argument("--lane-split", action="store_true", help="Apply SIGReg only on mHC Lane 1 (z_world)")
-    parser.add_argument("--deep-write", action="store_true", help="Enable uTTT cross-depth Lane 2 writes")
+    parser.add_argument("--lane-split", action="store_true")
+    parser.add_argument("--deep-write", action="store_true")
     parser.add_argument("--chunking-mode", choices=["hnet", "fixed_stride", "none"], default="hnet")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--skip-arms", type=str, default="", help="Comma-separated arm names to skip")
-    parser.add_argument("--compile", action="store_true", help="Enable torch.compile(dynamic=True) on CUDA")
-    parser.add_argument("--out", type=str, default="runs/exp4_showdown_summary.json")
+    parser.add_argument("--skip-arms", type=str, default="")
+    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--out", type=str, default="runs/exp4_v4_showdown_summary.json")
     args = parser.parse_args()
+
+    if args.use_v4_defaults:
+        args.no_engram = True
+        args.chunking_mode = "none"
+        args.full_target_write = True
 
     device = get_best_device()
     vocab_size = 256 if args.dataset == "synthetic" else 50257
     tokens_per_arm = args.steps * args.batch_size * args.grad_accum * args.seq_len
-    cached_req = max(args.train_tokens, tokens_per_arm)
+    cached_req = max(args.train_tokens, tokens_per_arm + args.seq_len + 1)
 
     print(
-        f"Running Experiment 4 v3 on device={device} | preset={args.preset} | dataset={args.dataset} "
-        f"| tokens/arm={tokens_per_arm/1e6:.2f}M | buffer>={cached_req/1e6:.2f}M"
+        f"Running Experiment 4 v4 on device={device} | dataset={args.dataset} | "
+        f"engram={not args.no_engram} | chunk={args.chunking_mode} | max_phase={args.max_phase} | "
+        f"full_target={args.full_target_write} | tokens/arm={tokens_per_arm/1e6:.2f}M"
     )
     train_b, val_b = make_text_batchers(
-        dataset=args.dataset,
-        seq_len=args.seq_len,
-        vocab_size=vocab_size,
-        train_tokens=cached_req,
-        seed=args.seed,
+        dataset=args.dataset, seq_len=args.seq_len, vocab_size=vocab_size,
+        train_tokens=cached_req, seed=args.seed,
     )
     actual_cached = len(train_b.data) if hasattr(train_b, "data") else tokens_per_arm
+    n_disjoint_win = getattr(train_b, "_n_win", None)
     data_hygiene = {
         "tokens_per_arm": tokens_per_arm,
         "cached_train_tokens": int(actual_cached),
         "effective_epochs": round(tokens_per_arm / max(actual_cached, 1), 3),
-        "single_pass": tokens_per_arm <= actual_cached,
+        "strict_non_overlapping_single_pass": (
+            (args.steps * args.batch_size * args.grad_accum) <= n_disjoint_win
+            if n_disjoint_win is not None else True
+        ),
     }
 
     c4_kw = dict(
         vocab_size=vocab_size,
         max_seq_len=args.seq_len,
         phase=1,
+        use_engram=not args.no_engram,
+        use_mhc=not args.no_mhc,
+        max_loops=args.max_loops,
+        use_ulacet_memory=(args.max_phase >= 3),
+        fast_chunk_concepts=args.fast_chunk_concepts,
+        fast_write_surprise_only=not args.full_target_write,
+        use_sigreg=(args.sigreg_weight > 0.0),
+        use_world_model=(args.world_weight > 0.0),
         sigreg_loss_weight=args.sigreg_weight,
         world_loss_weight=args.world_weight,
         sigreg_on_world_lane=args.lane_split,
@@ -272,6 +292,8 @@ def main() -> None:
             grad_accum=args.grad_accum, lr=args.lr, eval_every=max(args.steps // 6, 1),
             eval_batches=args.eval_batches, device=device, label=name, compile_model=args.compile,
         )
+        moes = [mod for mod in m.modules() if isinstance(mod, AuxLossFreeMoE)]
+        res["grouped_mm_layers"] = f"{sum(1 for mod in moes if mod._grouped_mm_ok is True)}/{len(moes)}"
         res["params"] = params
         results[name] = res
         del m
@@ -286,13 +308,13 @@ def main() -> None:
         results["Continuum-4-Full"] = train_c4_progressive_awakening(
             c4_model, train_b, val_b, total_steps=args.steps, batch_size=args.batch_size,
             grad_accum=args.grad_accum, lr=args.lr, eval_batches=args.eval_batches,
-            device=device, compile_model=args.compile,
+            max_phase=args.max_phase, device=device, compile_model=args.compile,
         )
         del c4_model
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    verdict: Dict[str, Any] = {"test": "Exp4_Full_Four_Pillar_Showdown_v3"}
+    verdict: Dict[str, Any] = {"test": "Exp4_v4_Integration_Showdown"}
     if "Continuum-4-Full" in results:
         c4_f = results["Continuum-4-Full"]["final"]
         c4_ppl = c4_f["val_ppl"]
@@ -300,6 +322,7 @@ def main() -> None:
         c4_vram = results["Continuum-4-Full"]["peak_vram_mb"]
         verdict["c4_val_ppl"] = c4_ppl
         verdict["c4_eff_rank_ratio"] = c4_f.get("effective_rank_ratio")
+        verdict["c4_world_r2_h1"] = c4_f.get("world_r2_h1")
         verdict["c4_moe_load_cv"] = c4_f.get("moe_load_cv")
         verdict["c4_loop_monotonic_gain"] = c4_f.get("loop_monotonic_gain")
         for bname, short in [("Baseline-Transformer-MoE", "tf"), ("Baseline-KDA-MoE", "kda")]:
@@ -310,8 +333,7 @@ def main() -> None:
                 verdict[f"ppl_delta_vs_{short}_pct"] = round(100.0 * (c4_ppl - bppl) / max(bppl, 1e-6), 2)
                 verdict[f"speed_delta_vs_{short}_pct"] = round(100.0 * (c4_tps - btps) / max(btps, 1e-6), 2)
                 verdict[f"vram_delta_vs_{short}_pct"] = round(100.0 * (c4_vram - bvram) / max(bvram, 1e-6), 2) if bvram > 0 else 0.0
-        # Competitive threshold: within <= 3% PPL of KDA-MoE (or Transformer-MoE) with non-collapsed rank >= 0.40
-        rank_ok = (c4_f.get("effective_rank_ratio") or 0.0) >= 0.40
+        rank_ok = (not (args.sigreg_weight > 0.0)) or ((c4_f.get("effective_rank_ratio") or 0.0) >= 0.40)
         if "ppl_delta_vs_kda_pct" in verdict:
             verdict["passed_vs_kda_3pct"] = rank_ok and (verdict["ppl_delta_vs_kda_pct"] <= 3.0)
         if "ppl_delta_vs_tf_pct" in verdict:
@@ -319,8 +341,9 @@ def main() -> None:
     else:
         verdict["status"] = "partial_run"
 
+    keep_h = ("step", "phase", "tokens_seen", "elapsed_sec", "train_ce", "val_ce", "val_ppl", "tok_per_sec", "moe_load_cv", "effective_rank_ratio", "world_r2_h1")
     summary = {
-        "experiment": "Exp4_v3_Full_Four_Pillar_Showdown",
+        "experiment": "Exp4_v4_Integration_Showdown",
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else str(device),
         "config": vars(args),
@@ -329,10 +352,12 @@ def main() -> None:
         "arms": {
             k: {
                 "params": v["params"],
+                "grouped_mm_layers": v.get("grouped_mm_layers"),
                 "final": v["final"],
                 "elapsed_sec": v["elapsed_sec"],
                 "avg_tok_per_sec": v["avg_tok_per_sec"],
                 "peak_vram_mb": v["peak_vram_mb"],
+                "history": [{hk: r[hk] for hk in keep_h if hk in r} for r in v["history"]],
             }
             for k, v in results.items()
         },

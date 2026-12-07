@@ -24,6 +24,20 @@ import torch.nn.functional as F
 _HAS_GROUPED_MM = hasattr(F, "grouped_mm")
 
 
+def _is_cuda_bf16_autocast(x: torch.Tensor) -> bool:
+    """Return True when CUDA BF16 autocast is active (even if residual tensor x stayed FP32)."""
+    if not x.is_cuda:
+        return False
+    try:
+        return bool(torch.is_autocast_enabled("cuda")) and (
+            torch.get_autocast_dtype("cuda") == torch.bfloat16
+        )
+    except TypeError:
+        return bool(torch.is_autocast_enabled()) and (
+            torch.get_autocast_gpu_dtype() == torch.bfloat16
+        )
+
+
 class SwiGLUExpert(nn.Module):
     """Compact SwiGLU feed-forward expert."""
 
@@ -91,7 +105,9 @@ class AuxLossFreeMoE(nn.Module):
         return self.routed_w_gate_up.numel() + self.routed_w_down.numel()
 
     def _can_use_grouped_mm(self, x: torch.Tensor) -> bool:
-        if not _HAS_GROUPED_MM or not x.is_cuda or x.dtype != torch.bfloat16:
+        if not _HAS_GROUPED_MM or not x.is_cuda:
+            return False
+        if x.dtype != torch.bfloat16 and not _is_cuda_bf16_autocast(x):
             return False
         if (self.d_model % 16 != 0) or (self.d_expert % 16 != 0):
             return False
@@ -134,17 +150,18 @@ class AuxLossFreeMoE(nn.Module):
         counts = torch.bincount(sorted_exp, minlength=e)
         offs = counts.cumsum(0, dtype=torch.int32)
 
-        sorted_x = x_flat[orig_tok_idx].contiguous()  # (N*K, D) bf16
-        w_gu = self.routed_w_gate_up.to(sorted_x.dtype)
-        w_dn = self.routed_w_down.to(sorted_x.dtype)
+        sorted_x = x_flat[orig_tok_idx].to(torch.bfloat16).contiguous()  # (N*K, D) bf16
+        w_gu = self.routed_w_gate_up.to(torch.bfloat16)
+        w_dn = self.routed_w_down.to(torch.bfloat16)
 
         gu = F.grouped_mm(sorted_x, w_gu, offs=offs)  # (N*K, 2H)
         gate, up = gu.chunk(2, dim=-1)
         hid = F.silu(gate) * up
         exp_out = F.grouped_mm(hid, w_dn, offs=offs)  # (N*K, D)
 
-        weighted = (exp_out * flat_w[order].to(exp_out.dtype)).to(x_flat.dtype)
-        out = torch.zeros_like(x_flat)
+        out_dtype = torch.bfloat16 if (x_flat.dtype == torch.bfloat16 or _is_cuda_bf16_autocast(x_flat)) else x_flat.dtype
+        weighted = (exp_out * flat_w[order].to(exp_out.dtype)).to(out_dtype)
+        out = torch.zeros(x_flat.shape, device=x_flat.device, dtype=out_dtype)
         out.index_add_(0, orig_tok_idx, weighted)
         return out
 
@@ -185,10 +202,11 @@ class AuxLossFreeMoE(nn.Module):
         x_flat = x.reshape(-1, self.d_model)  # (N, D)
         active_flat = active_mask.bool().reshape(-1) if active_mask is not None else None
 
-        # 1. Shared experts (always active for common patterns)
-        shared_out = torch.zeros_like(x_flat)
+        # 1. Shared experts (avoid allocating an extra zeroed FP32 tensor when shared >= 1)
+        shared_out: Optional[torch.Tensor] = None
         for exp in self.shared_experts:
-            shared_out = shared_out + exp(x_flat)
+            e_out = exp(x_flat)
+            shared_out = e_out if shared_out is None else (shared_out + e_out)
 
         # 2. Routed experts with aux-loss-free biased selection
         raw_logits = self.router(x_flat)  # (N, E)
@@ -221,7 +239,7 @@ class AuxLossFreeMoE(nn.Module):
         else:
             routed_out = self._dispatch_dense_batched(x_flat, topk_idx, topk_weights, active_flat)
 
-        combined = shared_out + routed_out
+        combined = routed_out if shared_out is None else (shared_out + routed_out.to(shared_out.dtype))
         if active_flat is not None:
             combined = combined * active_flat.to(combined.dtype).unsqueeze(-1)
         return combined.reshape(orig_shape)

@@ -30,12 +30,14 @@ class SIGRegLoss(nn.Module):
         t_max: float = 4.0,
         cov_weight: float = 0.25,
         var_weight: float = 1.0,
+        max_ep_samples: int = 4096,
     ) -> None:
         super().__init__()
         self.num_slices = num_slices
         self.num_knots = num_knots
         self.cov_weight = cov_weight
         self.var_weight = var_weight
+        self.max_ep_samples = max_ep_samples
 
         t_nodes = torch.linspace(t_min, t_max, num_knots, dtype=torch.float32)
         dt = (t_max - t_min) / max(num_knots - 1, 1)
@@ -80,8 +82,16 @@ class SIGRegLoss(nn.Module):
             u = torch.randn(self.num_slices, dim, device=z_flat.device, dtype=torch.float32)
             u = u / u.norm(dim=-1, keepdim=True).clamp_min(1e-8)
 
-            # 1D projections: (M, N)
-            proj = torch.matmul(u, z_flat.transpose(0, 1))
+            # Cap Epps-Pulley (M, N, K) tensor size on unchunked sequences (prevents ~1.6GB VRAM spike)
+            # while still computing var_loss & cov_loss over the FULL z_flat batch!
+            if self.max_ep_samples > 0 and n_samples > self.max_ep_samples:
+                ep_idx = torch.randint(0, n_samples, (self.max_ep_samples,), device=z_flat.device)
+                z_ep = z_flat[ep_idx]
+            else:
+                z_ep = z_flat
+
+            # 1D projections: (M, N_ep)
+            proj = torch.matmul(u, z_ep.transpose(0, 1))
 
             # Empirical characteristic function across frequency grid t_nodes: (M, N, K) -> (M, K)
             angles = proj.unsqueeze(-1) * self.t_nodes.view(1, 1, -1)

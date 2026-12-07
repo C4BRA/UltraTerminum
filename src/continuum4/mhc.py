@@ -83,8 +83,8 @@ class IterAdaLN(nn.Module):
             self.proj.bias[2 * d_model :].fill_(1.0)
 
     def forward(self, x: torch.Tensor, loop_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        idx = torch.tensor(loop_idx, device=x.device, dtype=torch.long)
-        cond = self.proj(self.loop_emb(idx))  # (3D,)
+        # Direct GPU row slice avoids per-call CPU->GPU torch.tensor(loop_idx) allocation
+        cond = self.proj(self.loop_emb.weight[loop_idx])  # (3D,)
         scale, shift, gate = cond.chunk(3, dim=-1)
         h = self.norm(x) * (1.0 + scale.to(x.dtype)) + shift.to(x.dtype)
         return h, gate.to(x.dtype)
@@ -136,6 +136,10 @@ class MHCStreamMixer(nn.Module):
         nn.init.normal_(self.dyn_post.weight, std=0.02)
         nn.init.normal_(self.dyn_res.weight, std=0.02)
 
+        slow_mask = torch.ones(n_lanes, dtype=torch.float32)
+        slow_mask[-1] = 0.0
+        self.register_buffer("_slow_mask", slow_mask, persistent=False)
+
     def compute_maps(
         self,
         lanes: torch.Tensor,
@@ -163,9 +167,7 @@ class MHCStreamMixer(nn.Module):
         # On fast intermediate loops where slow lane shouldn't write, zero out its H_post write
         # and keep its residual closer to self-identity while still allowing top-down reads via H_pre.
         if self.slow_lane_stride > 1 and (loop_idx % self.slow_lane_stride != 0):
-            slow_mask = torch.ones(self.n_lanes, device=lanes.device, dtype=lanes.dtype)
-            slow_mask[-1] = 0.0
-            h_post = h_post * slow_mask
+            h_post = h_post * self._slow_mask.to(dtype=lanes.dtype)
 
         return h_pre, h_post, h_res
 

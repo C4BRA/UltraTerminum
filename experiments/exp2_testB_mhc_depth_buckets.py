@@ -1,25 +1,14 @@
-"""Experiment 2 v3 (Kill-Tests B & D): 4-Lane mHC Recurrence + Predictive-Gap Depth Buckets.
+"""Experiment 2 v4 (Kill-Tests B & D): Fast Aux-Loss-Free 4-Lane mHC + Depth Buckets (1-4 Hop).
 
-Mechanistic test of Pillar 2 + Pillar 4 using dense multi-query pointer chasing (12 queries
-per sequence across 1-, 2-, 3-, and 4-hop paths on a 16-node permutation graph; chance=6.25%):
-    - Compact 1-core-layer `reasoning` preset (~2.7M active params) so Loop-1 is depth-limited
-      on 3-4 hop composition while K=4 loops can compose multi-hop chains.
-    - Multi-seed execution (`--seeds 42,43,44`) reporting mean +/- sample std (ddof=1).
-    - Arms (6):
-        1. Loop1-Control: max_loops=1 (no depth recursion)
-        2. C4-Uniform-4Loops: 4-Lane mHC looped K=4 uniformly (upper-bound depth compute)
-        3. C4-Random-Depth-Control: 4-Lane mHC with matched target fractions but RANDOM routing
-        4. C4-Learned-MoR: 4-Lane mHC with learned MoR depth router
-        5. C4-GapBucketed-mHC: Continuum-4 Predictive-Gap depth buckets + 4-lane Birkhoff mHC
-        6. C4-GapBucketed-NoMHC: Ablation stripping 4-lane Birkhoff mHC
+Fixes both Round-3 Exp 2 issues:
+    1. Disables `SIGReg` (`0.10`) & `world_loss` (`0.05`) BY DEFAULT (`--enable-aux-losses` opt-in)
+       so dense auxiliary losses across 128 tokens no longer drown CE on 12/128 sparse queries.
+    2. Bumps default `--batch-size 256` (up from 64, which used only 1.88 GB VRAM and stalled on
+       CPU kernel dispatch!) and adds `--compile` + fast single-seed screening default (`--seeds 42`,
+       expandable to `42,43,44` once `C4-Uniform-4Loops` clears >50% on 2-4 hop).
 
-Hard Kill-Criteria:
-    - Test D (non-dead compute): GapBucketed-mHC beats Loop1-Control by >= +3.0 pts.
-    - Routing validity: GapBucketed-mHC beats Random-Depth-Control (> 0.0 pts).
-    - Test B (competitive vs MoR): GapBucketed-mHC stays within 2.0 pts of Learned-MoR.
-
-Usage on Colab L4:
-    python experiments/exp2_testB_mhc_depth_buckets.py --preset reasoning --steps 1200 --batch-size 64 --seeds 42,43,44
+Usage on Colab L4 (~6-10 min for 1 seed, ~20-30 min for 3 seeds):
+    python experiments/exp2_testB_mhc_depth_buckets.py --preset reasoning --steps 1500 --batch-size 256 --seeds 42
 """
 
 from __future__ import annotations
@@ -69,9 +58,9 @@ def eval_by_hop(
         x, y, ans_pos, q_hops = gen.next_batch(batch_size, device)
         if amp_dtype is not None:
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-                out = model(x, targets=y, return_diagnostics=True)
+                out = model(x, targets=y, return_diagnostics=model.cfg.use_world_model)
         else:
-            out = model(x, targets=y, return_diagnostics=True)
+            out = model(x, targets=y, return_diagnostics=model.cfg.use_world_model)
 
         b_idx = torch.arange(x.size(0), device=device).unsqueeze(1).expand_as(ans_pos)
         preds = out.logits[b_idx, ans_pos].argmax(dim=-1)
@@ -110,11 +99,19 @@ def train_reasoning_arm(
     lr: float,
     eval_batches: int,
     device: torch.device,
+    compile_model: bool = False,
 ) -> Dict[str, Any]:
     enable_fast_cuda_math(device)
     amp_dtype = get_autocast_dtype(device)
-    model = model.to(device)
-    opt = make_optimizer(model, lr=lr, weight_decay=0.02)
+    raw_model = model.to(device)
+    run_model: torch.nn.Module = raw_model
+    if compile_model and device.type == "cuda":
+        try:
+            run_model = torch.compile(raw_model, dynamic=False)
+        except Exception as exc:
+            print(f"[{name}] torch.compile failed ({exc}); running eager.")
+
+    opt = make_optimizer(raw_model, lr=lr, weight_decay=0.02)
     warmup = max(20, steps // 10)
     log_every = max(steps // 4, 1)
 
@@ -125,7 +122,7 @@ def train_reasoning_arm(
     total_tokens = 0
     t_seg = time.perf_counter()
 
-    model.train()
+    raw_model.train()
     for step in range(steps):
         cur_lr = cosine_lr(step, steps, lr, warmup_steps=warmup)
         for g in opt.param_groups:
@@ -136,32 +133,32 @@ def train_reasoning_arm(
         total_tokens += x.numel()
         if amp_dtype is not None:
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-                out = model(x, targets=y, return_diagnostics=False, need_logits=False)
+                out = run_model(x, targets=y, return_diagnostics=False, need_logits=False)
         else:
-            out = model(x, targets=y, return_diagnostics=False, need_logits=False)
+            out = run_model(x, targets=y, return_diagnostics=False, need_logits=False)
 
         out.loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         opt.step()
-        model.post_optimizer_step(return_metrics=False)
+        raw_model.post_optimizer_step(return_metrics=False)
 
         if (step + 1) % log_every == 0 or step == steps - 1:
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             train_elapsed += time.perf_counter() - t_seg
-            ev = eval_by_hop(model, val_gen, batch_size=batch_size, n_batches=min(6, eval_batches), device=device)
+            ev = eval_by_hop(raw_model, val_gen, batch_size=batch_size, n_batches=min(4, eval_batches), device=device)
             print(
-                f"[{name}] step {step+1}/{steps} | ce={out.ce_loss.item():.3f} "
+                f"[{name}] step {step+1}/{steps} ({train_elapsed:.0f}s) | ce={out.ce_loss.item():.3f} "
                 f"| mean={ev['acc_mean']:.1f}% (1h={ev['acc_1hop']:.0f}%, 2h={ev['acc_2hop']:.0f}%, "
                 f"3h={ev['acc_3hop']:.0f}%, 4h={ev['acc_4hop']:.0f}%)"
             )
-            model.train()
+            raw_model.train()
             t_seg = time.perf_counter()
 
-    final_ev = eval_by_hop(model, val_gen, batch_size=batch_size, n_batches=eval_batches, device=device)
+    final_ev = eval_by_hop(raw_model, val_gen, batch_size=batch_size, n_batches=eval_batches, device=device)
     peak_mb = torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0) if device.type == "cuda" else 0.0
     return {
-        "params": count_parameters(model),
+        "params": count_parameters(raw_model),
         "elapsed_sec": round(train_elapsed, 2),
         "tok_per_sec": round(total_tokens / max(train_elapsed, 1e-6), 1),
         "peak_vram_mb": round(peak_mb, 1),
@@ -184,17 +181,19 @@ def _aggregate_seeds(seed_runs: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Experiment 2 v3 (Kill-Tests B & D): mHC + Gap-Bucketed Recurrence")
+    parser = argparse.ArgumentParser(description="Experiment 2 v4 (Kill-Tests B & D): Aux-Loss-Free mHC + Depth Buckets")
     parser.add_argument("--preset", choices=["tiny", "reasoning", "micro"], default="reasoning")
-    parser.add_argument("--steps", type=int, default=1200)
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--steps", type=int, default=1500)
+    parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--seq-len", type=int, default=128)
-    parser.add_argument("--lr", type=float, default=1.2e-3)
-    parser.add_argument("--eval-batches", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=1.5e-3)
+    parser.add_argument("--eval-batches", type=int, default=8)
+    parser.add_argument("--enable-aux-losses", action="store_true", help="Re-enable SIGReg/WM (OFF by default to prevent sparse-task interference)")
     parser.add_argument("--trm-detach", action="store_true", help="Enable TRM detached loops instead of 4-step BPTT")
-    parser.add_argument("--seeds", type=str, default="42,43,44", help="Comma-separated random seeds")
-    parser.add_argument("--skip-arms", type=str, default="", help="Comma-separated arm names to skip")
-    parser.add_argument("--out", type=str, default="runs/exp2_testB_summary.json")
+    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--seeds", type=str, default="42", help="Comma-separated seeds (use 42 for fast screen, 42,43,44 to confirm)")
+    parser.add_argument("--skip-arms", type=str, default="")
+    parser.add_argument("--out", type=str, default="runs/exp2_v4_testB_summary.json")
     args = parser.parse_args()
 
     device = get_best_device()
@@ -207,9 +206,12 @@ def main() -> None:
             vocab_size=vocab_size,
             max_seq_len=args.seq_len,
             phase=2,
+            use_engram=False,
             use_dynamic_chunking=False,
             chunking_mode="none",
             use_ulacet_memory=False,
+            use_sigreg=args.enable_aux_losses,
+            use_world_model=args.enable_aux_losses,
             trm_detached_loops=args.trm_detach,
             loop_target_fracs=(1.0, 0.70, 0.50, 0.35),
             **kw,
@@ -237,10 +239,10 @@ def main() -> None:
             val_gen = MultiHopReasoningGenerator(vocab_size=vocab_size, seq_len=args.seq_len, n_nodes=16, n_queries=12, seed=s + 500)
             model = Continuum4Model(cfg)
             pc = count_parameters(model)
-            print(f"\n--- Arm: {name} | seed={s} | active={pc['active_neural_params']/1e6:.2f}M (chance=6.25%) ---")
+            print(f"\n--- Arm: {name} | seed={s} | active={pc['active_neural_params']/1e6:.2f}M | aux={args.enable_aux_losses} (chance=6.25%) ---")
             r = train_reasoning_arm(
                 f"{name}[s{s}]", model, train_gen, val_gen,
-                args.steps, args.batch_size, args.lr, args.eval_batches, device,
+                args.steps, args.batch_size, args.lr, args.eval_batches, device, compile_model=args.compile,
             )
             r["seed"] = s
             seed_runs.append(r)
@@ -255,14 +257,16 @@ def main() -> None:
         gap_acc, uni_acc, loop1_acc = m("C4-GapBucketed-mHC"), m("C4-Uniform-4Loops"), m("Loop1-Control")
         rand_acc, mor_acc, nomhc_acc = m("C4-Random-Depth-Control"), m("C4-Learned-MoR"), m("C4-GapBucketed-NoMHC")
 
+        pass_grok = uni_acc >= 25.0
         pass_d = (gap_acc - loop1_acc) >= 3.0
         pass_rand = (gap_acc - rand_acc) > 0.0
         pass_b = (gap_acc - mor_acc) >= -2.0
         verdict: Dict[str, Any] = {
-            "test": "Test_B_and_D_mHC_GapBucketed_Depth_v3",
+            "test": "Test_B_and_D_mHC_GapBucketed_Depth_v4",
             "seeds": seeds,
-            "std_note": "sample std (ddof=1) when n_seeds > 1",
+            "aux_losses_enabled": args.enable_aux_losses,
             "chance_acc_pct": 6.25,
+            "uniform4_grokked_gt_25pct": pass_grok,
             "uniform4_vs_loop1_gain_pts": round(uni_acc - loop1_acc, 2),
             "gap_vs_loop1_gain_pts": round(gap_acc - loop1_acc, 2),
             "gap_vs_random_depth_pts": round(gap_acc - rand_acc, 2),
@@ -274,13 +278,13 @@ def main() -> None:
             "passed_test_D_no_dead_compute": pass_d,
             "passed_beats_random_depth": pass_rand,
             "passed_test_B_gap_competitive_with_mor": pass_b,
-            "passed_all": pass_d and pass_rand and pass_b,
+            "passed_all": pass_grok and pass_d and pass_rand and pass_b,
         }
     else:
-        verdict = {"test": "Test_B_and_D_mHC_GapBucketed_Depth_v3", "status": "partial_run", "completed_arms": list(results.keys())}
+        verdict = {"test": "Test_B_and_D_mHC_GapBucketed_Depth_v4", "status": "partial_run", "completed_arms": list(results.keys())}
 
     summary = {
-        "experiment": "Exp2_v3_KillTestB_D_mHC_Recurrence",
+        "experiment": "Exp2_v4_KillTestB_D_mHC_Recurrence",
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else str(device),
         "config": vars(args),

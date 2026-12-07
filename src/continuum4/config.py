@@ -44,6 +44,7 @@ class C4Config:
     n_codec_dec_layers: int = 2
     codec_n_heads: int = 6
     codec_swa_window: int = 128
+    codec_all_attn: bool = False  # True = replace Tier-0 KDA layers with SWA (for Exp 7 attribution)
     kda_chunk_size: int = 32
     engram_table_size: int = 32768
     engram_d_emb: int = 64
@@ -243,6 +244,21 @@ def c4_micro(**overrides) -> C4Config:
     )
     defaults.update(overrides)
     return C4Config(**defaults)
+
+
+def c4_micro_v4(**overrides) -> C4Config:
+    """Pruned v4 BPE backbone (~58.9M total / ~44.8M active): drops H-Net & layer-0 Engram (killed by Exp 5),
+    uses calibrated SIGReg w=0.03 (passed Exp 1 v3), and raw FullTarget fast writes (beat GAP 3/3 in Exp 3 v3)."""
+    defaults = dict(
+        use_engram=False,
+        use_dynamic_chunking=False,
+        chunking_mode="none",
+        sigreg_loss_weight=0.03,
+        world_loss_weight=0.15,
+        fast_write_surprise_only=False,
+    )
+    defaults.update(overrides)
+    return c4_micro(**defaults)
 
 
 def c4_nano(**overrides) -> C4Config:
