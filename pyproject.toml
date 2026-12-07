@@ -16,6 +16,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+jax = [
+    "jax>=0.4.35",
+    "flax>=0.10.0",
+    "optax>=0.2.3",
+]
 colab = [
     "datasets>=2.20.0",
     "einops>=0.8.0",

@@ -9,10 +9,12 @@
 
 ---
 
-## Fresh v4 Colab Notebook (Recommended)
+## Colab Notebooks (TPU `v6e-1` JAX & GPU PyTorch)
 
-- **v4 Notebook (Direct Colab Import):** https://colab.research.google.com/github/C4BRA/UltraTerminum/blob/main/notebooks/01_continuum4_v4_colab_runner.ipynb
-- *Legacy v3 notebook preserved at `notebooks/00_continuum4_colab_runner.ipynb` for reproducibility.*
+- **Native JAX / TPU Runner (`v6e-1` Trillium, `v5e-*`, `v2-8`/`v3-8` — Recommended):** https://colab.research.google.com/github/C4BRA/UltraTerminum/blob/main/notebooks/02_continuum4_jax_tpu_runner.ipynb
+  - Uses `Flax NNX` + `Optax`, `jax.lax.ragged_dot` MoE, `jax.nn.dot_product_attention` (native GQA + SWA), `jax.lax.scan` KDA & Stage-2 `uLaCET-MoE`, rematerialized chunked CE, `jax.sharding.Mesh` single/multi-chip data parallelism, and optional Google Drive `.npy` token shard caching. Supports both exact PyTorch-matched `micro` and 256-MXU-aligned `v6e_micro` presets. Zero PyTorch import required on TPU.
+- **PyTorch / GPU Runner (A100 / L4 / H100 / T4):** https://colab.research.google.com/github/C4BRA/UltraTerminum/blob/main/notebooks/01_continuum4_v4_colab_runner.ipynb
+- *Archived v3 GPU notebook preserved at `notebooks/00_continuum4_colab_runner.ipynb` for reproducibility.*
 
 ### Recommended v4 Run Order (NVIDIA L4 GPU, 24 GB)
 
