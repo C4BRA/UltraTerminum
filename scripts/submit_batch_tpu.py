@@ -36,7 +36,7 @@ DEFAULT_REGION = "us-east1"
 DEFAULT_ZONE = "us-east1-d"
 DEFAULT_BUCKET = "ultraterminum-tpu-artifacts"
 DEFAULT_REPO_URL = "https://github.com/C4BRA/UltraTerminum.git"
-DEFAULT_SERVICE_ACCOUNT = ""
+DEFAULT_SERVICE_ACCOUNT = "ultraterminum-batch-sa@ultraterminum-tpu.iam.gserviceaccount.com"
 
 # Hard ALL-IN budget parameters (EUR 20.00 inclusive of VAT, taxes, FX & small GCP fees).
 DEFAULT_TOTAL_BUDGET_EUR = 20.00

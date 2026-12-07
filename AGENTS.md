@@ -9,6 +9,7 @@ Follow every rule below strictly, with zero hype and exact reported numbers.
 - **Primary Region / Zone:** `us-east1` / `us-east1-d` (`ct6e-standard-1t`, Trillium `v6e-1`, 1 chip, 32 GB HBM)
 - **Backup `v6e` Zones (same USD rate):** `us-east5-a`, `us-east5-b` (`--location us-east5` must match zone region)
 - **GCS Bucket:** `gs://ultraterminum-tpu-artifacts` (shards under `shards/`, results under `runs/`, ledger at `budget_ledger.json`)
+- **Batch Runner Service Account (least privilege, default in `submit_batch_tpu.py`):** `ultraterminum-batch-sa@ultraterminum-tpu.iam.gserviceaccount.com` (`roles/storage.objectAdmin` scoped to bucket only, `roles/logging.logWriter`, `roles/batch.agentReporter` — never use the default Compute Engine `roles/editor` SA)
 - **Hard Total Budget:** **`20.00 EUR` ALL-IN** (inclusive of VAT, taxes, FX drift, boot disks, GCS storage, and Cloud Logging).
   - Conservative conversion baked into `scripts/submit_batch_tpu.py`: `25%` VAT × `10%` overhead ÷ `1.05 USD/EUR` floor (`≈ 1.31 EUR_gross / USD_net`, ~`15.27 USD` net compute ceiling).
   - **NEVER** submit raw `gcloud compute instances create` or `gcloud compute tpus tpu-vm create` (the legacy Cloud TPU API is in maintenance mode and raw VMs risk orphan billing).
